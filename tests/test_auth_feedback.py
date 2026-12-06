@@ -3,80 +3,150 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+AUTH_ROOT = ROOT / "templates/ios/AuthDylib"
 
 
 class AuthFeedbackRegressionTests(unittest.TestCase):
-    def test_alert_submits_without_dismissing_auth_overlay(self) -> None:
-        source = (ROOT / "templates/ios/AuthDylib/AuthAlert.m").read_text(encoding="utf-8")
-        handler = source.split(
-            "- (void)primaryButtonTapped:",
-            maxsplit=1,
-        )[1].split("- (void)secondaryButtonTapped:", maxsplit=1)[0]
+    def read_auth(self, name: str) -> str:
+        return (AUTH_ROOT / name).read_text(encoding="utf-8")
 
-        self.assertIn("self.textField.text stringByTrimmingCharactersInSet", handler)
-        self.assertIn("self.busy = YES", handler)
-        self.assertIn("self.onInputSubmit(cardKey)", handler)
-        self.assertNotIn("dismissViewControllerAnimated", handler)
+    def test_alert_uses_independent_overlay_without_old_success_page(self) -> None:
+        header = self.read_auth("AuthAlert.h")
+        source = self.read_auth("AuthAlert.m")
 
-    def test_primary_button_is_always_visible_and_clickable_in_input_state(self) -> None:
-        source = (ROOT / "templates/ios/AuthDylib/AuthAlert.m").read_text(encoding="utf-8")
-        implementation_start = source.index("@implementation AuthAlertViewController")
-        input_config = source[
-            source.index("- (void)configureInputWithTitle:", implementation_start):
-            source.index("- (void)configureResultWithTitle:", implementation_start)
-        ]
-        text_changed = source[
-            source.index("- (void)textFieldChanged:"):
-            source.index("- (BOOL)textFieldShouldReturn:")
+        self.assertIn("@interface AuthAlert", header)
+        self.assertIn("showInputError:", header)
+        self.assertIn("AuthOverlayView", source)
+        self.assertNotIn("AuthAlertViewController", source)
+        self.assertNotIn("UIViewController", source)
+        self.assertNotIn("UIAlertController", source)
+        self.assertNotIn("UIAlertAction", source)
+        self.assertNotIn("showSuccess", source)
+        self.assertNotIn("进入应用", source)
+
+    def test_input_button_is_visible_and_empty_card_is_rejected_inline(self) -> None:
+        source = self.read_auth("AuthAlert.m")
+        implementation = source.index("@implementation AuthOverlayView")
+        show_input = source[
+            source.index("- (void)showInputWithTitle:", implementation):
+            source.index("- (void)showInputError:", implementation)
         ]
         handler = source[
-            source.index("- (void)primaryButtonTapped:"):
-            source.index("- (void)secondaryButtonTapped:")
+            source.index("- (void)primaryButtonTapped:", implementation):
+            source.index("- (void)keyboardWillChangeFrame:", implementation)
         ]
 
         self.assertIn("UIButtonTypeCustom", source)
         self.assertIn("UIControlStateDisabled", source)
-        self.assertIn("[self loadViewIfNeeded];", input_config)
-        self.assertIn("self.primaryButton.enabled = YES", input_config)
-        self.assertNotIn("self.primaryButton.enabled = textField.text.length > 0", text_changed)
+        self.assertIn("self.primaryButton.hidden = NO", show_input)
+        self.assertIn("self.primaryButton.enabled = YES", show_input)
         self.assertIn("cardKey.length == 0", handler)
+        self.assertIn("self.errorLabel.text = @\"请输入卡密\"", handler)
         self.assertIn("becomeFirstResponder", handler)
+        self.assertIn("self.onSubmit(cardKey)", handler)
 
-    def test_jailbreak_alert_stays_visible_while_server_responds(self) -> None:
-        source = (ROOT / "templates/ios/AuthDylib/AuthAlert.m").read_text(encoding="utf-8")
+    def test_alert_is_attached_to_host_window_and_can_be_dismissed(self) -> None:
+        source = self.read_auth("AuthAlert.m")
 
-        self.assertIn("applicationWindowForPresentation", source)
-        self.assertIn("presentControllerIfNeeded", source)
-        self.assertIn("presentingViewController", source)
-        self.assertNotIn("UIAlertController", source)
-        self.assertNotIn("UIAlertAction", source)
-        self.assertNotIn("dismissCurrentAlert", source)
-        self.assertNotIn("retryCount == 20", source)
-        self.assertNotIn("alertWindow", source)
-        self.assertNotIn("makeKeyAndVisible", source)
-        self.assertNotIn("UIWindowLevelAlert", source)
-        self.assertNotIn("autoDismissGeneration", source)
+        self.assertIn("[window addSubview:self]", source)
+        self.assertIn("[window bringSubviewToFront:self]", source)
+        self.assertIn("[overlay removeFromSuperview]", source)
 
-    def test_verified_alert_switches_state_in_same_controller(self) -> None:
-        source = (ROOT / "templates/ios/AuthDylib/AuthAlert.m").read_text(encoding="utf-8")
-        success = source.rsplit(
-            "- (void)showSuccessWithExpireDate:",
-            maxsplit=1,
-        )[1].split("- (void)showError:", maxsplit=1)[0]
-        card_error = source.split(
-            "- (void)showCardError:",
-            maxsplit=1,
-        )[1].split("- (void)showFrozenWithReason:", maxsplit=1)[0]
+    def test_existing_api_contract_remains_unchanged(self) -> None:
+        api_header = self.read_auth("AuthAPI.h")
+        api_source = self.read_auth("AuthAPI.m")
+        manager_header = self.read_auth("AuthManager.h")
 
-        self.assertIn("configureResultWithTitle", success)
-        self.assertIn('primaryTitle:@"进入应用"', success)
-        self.assertIn("showResultWithTitle", card_error)
-        self.assertIn('primaryTitle:@"重试"', card_error)
-        self.assertNotIn("dismissViewControllerAnimated", success)
-        self.assertNotIn("dismissViewControllerAnimated", card_error)
+        self.assertIn("/index.php/api/iosauth/getAppConfig", api_source)
+        self.assertIn("/index.php/api/iosauth/checkAuth", api_source)
+        self.assertIn("/index.php/api/iosauth/verify", api_source)
+        self.assertIn("getAppConfig:", api_header)
+        self.assertIn("checkAuthStatus:", api_header)
+        self.assertIn("verifyCard:", api_header)
+        self.assertIn("- (void)startAuth;", manager_header)
+
+    def test_verified_card_dismisses_overlay_and_starts_heartbeat(self) -> None:
+        manager = self.read_auth("AuthManager.m")
+        implementation = manager.index("@implementation AuthManager")
+        complete = manager[
+            manager.index("- (void)completeAuthorization", implementation):
+            manager.index("- (void)verify:", implementation)
+        ]
+
+        self.assertIn("[[AuthAlert shared] dismiss]", complete)
+        self.assertIn("[self startHeartbeat]", complete)
+        self.assertNotIn("showSuccess", complete)
+        self.assertNotIn("进入应用", complete)
+
+    def test_auto_authorized_state_skips_success_dialog(self) -> None:
+        manager = self.read_auth("AuthManager.m")
+        implementation = manager.index("@implementation AuthManager")
+        check_status = manager[
+            manager.index("- (void)checkStatusForGeneration:", implementation):
+            manager.index("- (void)showStatusForResponse:", implementation)
+        ]
+
+        self.assertIn("if (response.authorized)", check_status)
+        self.assertIn("[strongSelf completeAuthorization]", check_status)
+        self.assertNotIn("showSuccess", check_status)
+        self.assertNotIn("进入应用", check_status)
+
+    def test_failed_card_keeps_overlay_open_and_shows_message(self) -> None:
+        manager = self.read_auth("AuthManager.m")
+        implementation = manager.index("@implementation AuthManager")
+        verify = manager[
+            manager.index("- (void)verify:", implementation):
+            manager.index("- (void)cancelVerifyTimeout", implementation)
+        ]
+
+        self.assertIn("showInputError", verify)
+        self.assertIn("if (response.success)", verify)
+        self.assertIn("[strongSelf completeAuthorization]", verify)
+        error_branch = verify[
+            verify.index("if (error.length > 0)"):
+            verify.index("if (!response)")
+        ]
+        self.assertIn("showInputError:error", error_branch)
+        self.assertNotIn("dismiss", error_branch)
+
+    def test_verify_generation_and_timeout_prevent_stale_callbacks(self) -> None:
+        manager = self.read_auth("AuthManager.m")
+        implementation = manager.index("@implementation AuthManager")
+        verify = manager[
+            manager.index("- (void)verify:", implementation):
+            manager.index("- (void)cancelVerifyTimeout", implementation)
+        ]
+
+        self.assertIn("NSUInteger generation = ++self.verifyGeneration", verify)
+        self.assertIn("generation != strongSelf.verifyGeneration", verify)
+        self.assertIn("20 * NSEC_PER_SEC", verify)
+        self.assertIn("dispatch_block_cancel", manager)
+
+    def test_heartbeat_rechecks_authorization_and_stops_on_loss(self) -> None:
+        manager = self.read_auth("AuthManager.m")
+        implementation = manager.index("@implementation AuthManager")
+        heartbeat_start = manager.index("- (void)heartbeatCheck", implementation)
+        heartbeat = manager[
+            heartbeat_start:
+            manager.index("@end", heartbeat_start)
+        ]
+
+        self.assertIn("[strongSelf stopHeartbeat]", heartbeat)
+        self.assertIn("[strongSelf showStatusForResponse:response]", heartbeat)
+        self.assertIn("[strongSelf showInput]", heartbeat)
+
+    def test_entry_point_uses_single_notification_based_start(self) -> None:
+        source = self.read_auth("Main.m")
+
+        self.assertIn("UIApplicationDidFinishLaunchingNotification", source)
+        self.assertIn("UIApplicationDidBecomeActiveNotification", source)
+        self.assertIn("dispatch_once", source)
+        self.assertIn("[[AuthManager shared] startAuth]", source)
+        self.assertNotIn("objc_copyClassList", source)
+        self.assertNotIn("method_setImplementation", source)
 
     def test_device_id_is_stable_when_keychain_write_fails(self) -> None:
-        source = (ROOT / "templates/ios/AuthDylib/DeviceInfo.m").read_text(encoding="utf-8")
+        source = self.read_auth("DeviceInfo.m")
 
         self.assertIn("kDefaultsUDIDKey", source)
         self.assertIn("stringForKey:kDefaultsUDIDKey", source)
@@ -98,29 +168,13 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn(allowed, inject)
         self.assertIn("AUTH_SERVER_URL: ${{ inputs.server_url }}", inject)
 
-    def test_auto_authorized_alert_allows_switching_card(self) -> None:
-        manager = (ROOT / "templates/ios/AuthDylib/AuthManager.m").read_text(encoding="utf-8")
-        alert_header = (ROOT / "templates/ios/AuthDylib/AuthAlert.h").read_text(encoding="utf-8")
-        alert_source = (ROOT / "templates/ios/AuthDylib/AuthAlert.m").read_text(encoding="utf-8")
+    def test_encrypted_runtime_slots_stay_compatible_with_builder(self) -> None:
+        runtime = self.read_auth("AuthRuntimeConfig.m")
+        workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
 
-        check_status = manager[
-            manager.index("- (void)checkStatus"):
-            manager.index("- (void)showInput")
-        ]
-        verify_success = manager[
-            manager.index("if (resp.success)"):
-            manager.index("} else {", manager.index("if (resp.success)"))
-        ]
-
-        self.assertIn("[self showSuccess:resp]", check_status)
-        self.assertNotIn("allowSwitchCard:YES", verify_success)
-        self.assertIn("allowSwitchCard:(BOOL)allowSwitchCard", alert_header)
-        self.assertIn('secondaryTitle:allowSwitchCard ? @"更换卡密" : nil', alert_source)
-        self.assertIn("[weakSelf showInputAlert]", alert_source)
-        self.assertIn("allowSwitchCard:YES", manager[
-            manager.index("- (void)showSuccess:"):
-            manager.index("- (void)startHB")
-        ])
+        self.assertIn("__ENCRYPTED_URL_PLACEHOLDER_128B_", runtime)
+        self.assertIn("__ENCRYPTED_KEY_PLACEHOLDER_128B_", runtime)
+        self.assertIn("def encrypted_slot", workflow)
 
 
 if __name__ == "__main__":
