@@ -24,7 +24,10 @@ jobs:
           unzip -q bootstrap-source.zip -d "$RUNNER_TEMP/source"
           rsync -a "$RUNNER_TEMP/source/" .
           rm -f bootstrap-source.zip
-          git rm -f .github/workflows/bootstrap-source.yml
+          cp .github/workflows/bootstrap-source.yml "$RUNNER_TEMP/bootstrap-source.yml"
+          rm -rf .github/workflows
+          mkdir -p .github/workflows
+          cp "$RUNNER_TEMP/bootstrap-source.yml" .github/workflows/bootstrap-source.yml
       - name: Commit source
         run: |
           set -euo pipefail
