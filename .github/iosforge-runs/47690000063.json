@@ -8,5 +8,12 @@
   "notify_via_github": false,
   "created_at": "2026-12-06T19:12:34Z",
   "source": null,
-  "outputs": []
+  "outputs": [
+    {
+      "path": "sources/Download/AuthDylib.dylib",
+      "sha": "dce3feb1dd8fcb5d415f93f3fa6c046b1ce56960"
+    }
+  ],
+  "status": "success",
+  "completed_at": "2026-12-06T19:13:45Z"
 }
