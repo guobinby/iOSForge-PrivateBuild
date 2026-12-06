@@ -51,12 +51,14 @@
     self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.42];
     self.translatesAutoresizingMaskIntoConstraints = NO;
     self.accessibilityViewIsModal = YES;
+    self.userInteractionEnabled = YES;
 
     self.panelView = [[UIView alloc] init];
     self.panelView.translatesAutoresizingMaskIntoConstraints = NO;
     self.panelView.backgroundColor = [UIColor systemBackgroundColor];
     self.panelView.layer.cornerRadius = 12.0;
     self.panelView.layer.masksToBounds = YES;
+    self.panelView.userInteractionEnabled = YES;
     [self addSubview:self.panelView];
 
     UIStackView *stack = [[UIStackView alloc] init];
@@ -106,6 +108,8 @@
 
     self.primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.primaryButton.backgroundColor = [UIColor systemBlueColor];
+    self.primaryButton.userInteractionEnabled = YES;
+    self.primaryButton.exclusiveTouch = YES;
     self.primaryButton.layer.cornerRadius = 8.0;
     self.primaryButton.titleLabel.font = [UIFont systemFontOfSize:16.0
                                                        weight:UIFontWeightSemibold];
@@ -119,6 +123,14 @@
     [self.primaryButton addTarget:self
                            action:@selector(primaryButtonTapped:)
                  forControlEvents:UIControlEventTouchUpInside];
+    [self.primaryButton addTarget:self
+                           action:@selector(primaryButtonTouchDown:)
+                 forControlEvents:UIControlEventTouchDown];
+    [self.primaryButton addTarget:self
+                           action:@selector(primaryButtonTouchEnded:)
+                 forControlEvents:UIControlEventTouchUpInside |
+                                  UIControlEventTouchUpOutside |
+                                  UIControlEventTouchCancel];
     [self.primaryButton.heightAnchor constraintEqualToConstant:48.0].active = YES;
 
     [stack addArrangedSubview:self.titleLabel];
@@ -224,6 +236,7 @@
     self.textField.placeholder = placeholder.length > 0 ? placeholder : @"请输入卡密";
     self.primaryButton.hidden = NO;
     self.primaryButton.enabled = YES;
+    self.primaryButton.userInteractionEnabled = YES;
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
@@ -237,6 +250,7 @@
     self.textField.enabled = YES;
     self.primaryButton.hidden = NO;
     self.primaryButton.enabled = YES;
+    self.primaryButton.userInteractionEnabled = YES;
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
 }
@@ -298,11 +312,24 @@
         [self.textField becomeFirstResponder];
         return;
     }
-    if (!self.onSubmit) return;
+    if (!self.onSubmit) {
+        self.errorLabel.text = @"授权尚未初始化，请重新打开应用";
+        self.errorLabel.hidden = NO;
+        return;
+    }
 
     self.errorLabel.hidden = YES;
     [self setBusy:YES];
     self.onSubmit(cardKey);
+}
+
+- (void)primaryButtonTouchDown:(UIButton *)sender {
+    if (self.busy) return;
+    sender.alpha = 0.72;
+}
+
+- (void)primaryButtonTouchEnded:(UIButton *)sender {
+    sender.alpha = self.busy ? 0.62 : 1.0;
 }
 
 - (void)keyboardWillChangeFrame:(NSNotification *)notification {
@@ -334,6 +361,8 @@
 @interface AuthAlert ()
 
 @property (nonatomic, strong) AuthOverlayView *overlayView;
+@property (nonatomic, assign) BOOL windowRetryScheduled;
+@property (nonatomic, assign) BOOL observingWindowChanges;
 
 @end
 
@@ -349,8 +378,9 @@
 }
 
 - (UIWindow *)targetWindow {
-    UIWindow *bestWindow = nil;
-    CGFloat bestLevel = -CGFLOAT_MAX;
+    UIWindow *keyWindow = nil;
+    UIWindow *fallbackWindow = nil;
+    CGFloat fallbackLevel = -CGFLOAT_MAX;
 
     if (@available(iOS 13.0, *)) {
         for (UIScene *candidate in [UIApplication sharedApplication].connectedScenes) {
@@ -367,15 +397,20 @@
                                                            options:NSCaseInsensitiveSearch].location != NSNotFound) {
                     continue;
                 }
-                if (window.isKeyWindow || window.windowLevel > bestLevel) {
-                    bestWindow = window;
-                    bestLevel = window.windowLevel;
+                if (window.isKeyWindow) {
+                    if (!keyWindow || window.windowLevel > keyWindow.windowLevel) {
+                        keyWindow = window;
+                    }
+                } else if (window.windowLevel > fallbackLevel) {
+                    fallbackWindow = window;
+                    fallbackLevel = window.windowLevel;
                 }
             }
         }
     }
 
-    if (bestWindow) return bestWindow;
+    if (keyWindow) return keyWindow;
+    if (fallbackWindow) return fallbackWindow;
 
     NSObject<UIApplicationDelegate> *delegate =
         (NSObject<UIApplicationDelegate> *)[UIApplication sharedApplication].delegate;
@@ -397,6 +432,15 @@
         self.overlayView.onSubmit = ^(NSString *cardKey) {
             if (weakSelf.onVerify) weakSelf.onVerify(cardKey);
         };
+        if (!self.observingWindowChanges) {
+            self.observingWindowChanges = YES;
+            [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
+                                                              object:nil
+                                                               queue:[NSOperationQueue mainQueue]
+                                                          usingBlock:^(NSNotification *note) {
+                [weakSelf attachOverlayIfPossible:0];
+            }];
+        }
     }
     return self.overlayView;
 }
@@ -408,19 +452,24 @@
     UIWindow *window = [self targetWindow];
     if (window) {
         [overlay attachToWindow:window];
-        if (overlay.inputMode && !overlay.busy) {
+        if (window.isKeyWindow && overlay.inputMode && !overlay.busy) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 [overlay.textField becomeFirstResponder];
             });
         }
-        return;
+        if (window.isKeyWindow) {
+            self.windowRetryScheduled = NO;
+            return;
+        }
     }
 
-    if (retryCount < 50) {
+    if (retryCount < 100 && !self.windowRetryScheduled) {
+        self.windowRetryScheduled = YES;
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
+            weakSelf.windowRetryScheduled = NO;
             [weakSelf attachOverlayIfPossible:retryCount + 1];
         });
     }
@@ -480,6 +529,7 @@
     dispatch_async(dispatch_get_main_queue(), ^{
         AuthOverlayView *overlay = self.overlayView;
         self.overlayView = nil;
+        self.windowRetryScheduled = NO;
         self.onVerify = nil;
         [overlay endEditing:YES];
         [NSLayoutConstraint deactivateConstraints:overlay.windowConstraints ?: @[]];

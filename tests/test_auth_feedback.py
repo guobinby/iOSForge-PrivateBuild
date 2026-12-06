@@ -40,10 +40,12 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("UIControlStateDisabled", source)
         self.assertIn("self.primaryButton.hidden = NO", show_input)
         self.assertIn("self.primaryButton.enabled = YES", show_input)
+        self.assertIn("self.primaryButton.userInteractionEnabled = YES", show_input)
         self.assertIn("cardKey.length == 0", handler)
         self.assertIn("self.errorLabel.text = @\"请输入卡密\"", handler)
         self.assertIn("becomeFirstResponder", handler)
         self.assertIn("self.onSubmit(cardKey)", handler)
+        self.assertIn("授权尚未初始化，请重新打开应用", handler)
 
     def test_alert_is_attached_to_host_window_and_can_be_dismissed(self) -> None:
         source = self.read_auth("AuthAlert.m")
@@ -51,6 +53,27 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("[window addSubview:self]", source)
         self.assertIn("[window bringSubviewToFront:self]", source)
         self.assertIn("[overlay removeFromSuperview]", source)
+
+    def test_overlay_prefers_key_window_and_retries_until_touchable(self) -> None:
+        source = self.read_auth("AuthAlert.m")
+        target = source[
+            source.index("- (UIWindow *)targetWindow"):
+            source.index("- (AuthOverlayView *)ensureOverlay")
+        ]
+        attach = source[
+            source.index("- (void)attachOverlayIfPossible:"):
+            source.index(
+                "- (void)showLoadingWithTitle:",
+                source.index("- (void)attachOverlayIfPossible:"),
+            )
+        ]
+
+        self.assertIn("UIWindow *keyWindow = nil", target)
+        self.assertIn("if (keyWindow) return keyWindow", target)
+        self.assertIn("if (window.isKeyWindow)", attach)
+        self.assertIn("retryCount < 100", attach)
+        self.assertIn("windowRetryScheduled", attach)
+        self.assertIn("UIWindowDidBecomeKeyNotification", source)
 
     def test_existing_api_contract_remains_unchanged(self) -> None:
         api_header = self.read_auth("AuthAPI.h")
