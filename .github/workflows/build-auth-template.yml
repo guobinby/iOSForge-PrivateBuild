@@ -1,0 +1,59 @@
+name: Build AuthDylib Template
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-auth-template.yml'
+      - 'templates/ios/AuthDylib/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build-template:
+    name: Build signed-source AuthDylib template
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-ios
+        with:
+          xcode-version: ${{ vars.IOSFORGE_XCODE_VERSION || '16.4' }}
+          theos: 'true'
+      - name: Compile AuthDylib with encrypted config slots
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/authdylib-template"
+          mkdir -p "$output"
+          iosforge --source-dir templates/ios/AuthDylib build-dylib \
+            --output-dir "$output"
+          test -f "$output/AuthDylib.dylib"
+          strings "$output/AuthDylib.dylib" | grep -F "__ENCRYPTED_URL_PLACEHOLDER_128B_"
+          strings "$output/AuthDylib.dylib" | grep -F "__ENCRYPTED_KEY_PLACEHOLDER_128B_"
+          file "$output/AuthDylib.dylib"
+          shasum -a 256 "$output/AuthDylib.dylib"
+      - name: Upload AuthDylib template
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuthDylib-template
+          path: ${{ runner.temp }}/authdylib-template/AuthDylib.dylib
+          if-no-files-found: error
+      - name: Publish AuthDylib template to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="templates/ios/AuthDylib_template.dylib"
+          cp "$RUNNER_TEMP/authdylib-template/AuthDylib.dylib" "$target"
+          if git diff --quiet -- "$target"; then
+            echo "Template is already current."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$target"
+          git commit -m "Update precompiled AuthDylib template"
+          git pull --rebase origin main
+          git push origin HEAD:main

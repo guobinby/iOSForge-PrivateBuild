@@ -1,0 +1,360 @@
+name: iOSForge IPA Inject
+run-name: iOSForge IPA · ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Private release containing the uploaded build input
+        required: true
+        type: string
+      request_id:
+        description: Backend build identifier
+        required: true
+        type: string
+      source_sha256:
+        description: Expected SHA-256 of the uploaded input
+        required: true
+        type: string
+      source_kind:
+        description: Build from an Xcode source ZIP or inject an existing IPA
+        required: true
+        type: choice
+        options:
+          - xcode
+          - ipa
+      source_asset:
+        description: Private release asset name (source.zip or source.ipa)
+        required: true
+        type: string
+      source_team_id:
+        description: Optional Apple Team ID metadata
+        required: false
+        default: ''
+        type: string
+      xcode_project:
+        description: Xcode project path relative to the source root
+        required: false
+        default: ''
+        type: string
+      xcode_scheme:
+        description: Xcode shared scheme
+        required: false
+        default: ''
+        type: string
+      bundle_id:
+        description: Optional Bundle ID override
+        required: false
+        default: ''
+        type: string
+      short_version:
+        description: Optional CFBundleShortVersionString override
+        required: false
+        default: ''
+        type: string
+      build_number:
+        description: Optional CFBundleVersion override
+        required: false
+        default: ''
+        type: string
+      dylib_name:
+        description: Injected dylib filename (default AuthDylib.dylib)
+        required: false
+        default: AuthDylib.dylib
+        type: string
+      app_icon_asset:
+        description: Optional private release icon asset
+        required: false
+        default: ''
+        type: string
+      app_icon_sha256:
+        description: Optional icon SHA-256
+        required: false
+        default: ''
+        type: string
+      server_url:
+        description: Fixed authorization server URL (http://ios.m3a.cn or https://ios.m3a.cn)
+        required: true
+        default: https://ios.m3a.cn
+        type: string
+      app_key:
+        description: Authorization application key compiled into AuthDylib
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: iosforge-ipa-${{ inputs.request_id }}
+  cancel-in-progress: false
+
+env:
+  REQUEST_ID: ${{ inputs.request_id }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
+  SOURCE_KIND: ${{ inputs.source_kind }}
+  SOURCE_ASSET: ${{ inputs.source_asset }}
+  APP_ICON_ASSET: ${{ inputs.app_icon_asset }}
+  DYLIB_NAME: ${{ inputs.dylib_name }}
+  OUTPUT_NAME: iosforge-${{ inputs.request_id }}-injected-unsigned.ipa
+
+jobs:
+  build:
+    name: Build and inject unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ios
+        with:
+          xcode-version: ${{ vars.IOSFORGE_XCODE_VERSION || '16.4' }}
+          theos: 'true'
+      - name: Validate build inputs
+        shell: bash
+        env:
+          SOURCE_SHA256: ${{ inputs.source_sha256 }}
+          AUTH_SERVER_URL: ${{ inputs.server_url }}
+          AUTH_APP_KEY: ${{ inputs.app_key }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          SHORT_VERSION: ${{ inputs.short_version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          APP_ICON_ASSET: ${{ inputs.app_icon_asset }}
+          APP_ICON_SHA256: ${{ inputs.app_icon_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUEST_ID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || { echo "Invalid request_id"; exit 1; }
+          [[ "$RELEASE_TAG" =~ ^iosforge-ipa-[a-z0-9-]+$ ]] || { echo "Invalid release_tag"; exit 1; }
+          [[ "$SOURCE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Invalid source_sha256"; exit 1; }
+          [[ "$SOURCE_KIND" =~ ^(xcode|ipa)$ ]] || { echo "Invalid source_kind"; exit 1; }
+          [[ "$SOURCE_ASSET" =~ ^source\.(zip|ipa)$ ]] || { echo "Invalid source_asset"; exit 1; }
+          case "$AUTH_SERVER_URL" in
+            http://ios.m3a.cn|https://ios.m3a.cn) ;;
+            *)
+              echo "Only http://ios.m3a.cn or https://ios.m3a.cn is allowed as the authorization server URL";
+              exit 1
+              ;;
+          esac
+          test "$DYLIB_NAME" = "AuthDylib.dylib" || { echo "Invalid dylib_name"; exit 1; }
+          [[ -z "$BUNDLE_ID" || "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{1,254}$ ]] || { echo "Invalid bundle_id"; exit 1; }
+          [[ -z "$SHORT_VERSION" || "$SHORT_VERSION" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || { echo "Invalid short_version"; exit 1; }
+          [[ -z "$BUILD_NUMBER" || "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || { echo "Invalid build_number"; exit 1; }
+          if [[ -n "$APP_ICON_ASSET" ]]; then
+            [[ "$APP_ICON_ASSET" =~ ^app-icon\.(png|jpg)$ ]] || { echo "Invalid app_icon_asset"; exit 1; }
+            [[ "$APP_ICON_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Invalid app_icon_sha256"; exit 1; }
+          else
+            test -z "$APP_ICON_SHA256" || { echo "Icon hash requires an icon asset"; exit 1; }
+          fi
+          if [[ "$SOURCE_KIND" = "xcode" ]]; then
+            test "$SOURCE_ASSET" = "source.zip" || { echo "Xcode input must be source.zip"; exit 1; }
+          else
+            test "$SOURCE_ASSET" = "source.ipa" || { echo "IPA input must be source.ipa"; exit 1; }
+          fi
+          [[ "$OUTPUT_NAME" =~ ^iosforge-[A-Za-z0-9-]+-injected-unsigned\.ipa$ ]] || { echo "Invalid output name"; exit 1; }
+          echo "::add-mask::$AUTH_APP_KEY"
+      - name: Download and verify build input
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA256: ${{ inputs.source_sha256 }}
+          APP_ICON_SHA256: ${{ inputs.app_icon_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ipa-input"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "$SOURCE_ASSET" \
+            --dir "$RUNNER_TEMP/ipa-input" \
+            --clobber
+          input_path="$RUNNER_TEMP/ipa-input/$SOURCE_ASSET"
+          test -f "$input_path" || { echo "Downloaded input is missing"; exit 1; }
+          actual="$(shasum -a 256 "$input_path" | awk '{print $1}')"
+          actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+          expected="$(printf '%s' "$SOURCE_SHA256" | tr '[:upper:]' '[:lower:]')"
+          test "$actual" = "$expected" || { echo "Input SHA-256 mismatch"; exit 1; }
+          if [[ -n "$APP_ICON_ASSET" ]]; then
+            gh release download "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "$APP_ICON_ASSET" \
+              --dir "$RUNNER_TEMP/ipa-input" \
+              --clobber
+            icon_path="$RUNNER_TEMP/ipa-input/$APP_ICON_ASSET"
+            test -f "$icon_path" || { echo "Downloaded app icon is missing"; exit 1; }
+            icon_actual="$(shasum -a 256 "$icon_path" | awk '{print $1}')"
+            icon_actual="$(printf '%s' "$icon_actual" | tr '[:upper:]' '[:lower:]')"
+            icon_expected="$(printf '%s' "$APP_ICON_SHA256" | tr '[:upper:]' '[:lower:]')"
+            test "$icon_actual" = "$icon_expected" || { echo "App icon SHA-256 mismatch"; exit 1; }
+          fi
+          if [[ "$SOURCE_KIND" = "xcode" ]]; then
+            mkdir -p "$GITHUB_WORKSPACE/ipa-work/source"
+            python3 .github/scripts/ipa_inject.py extract-source \
+              "$input_path" \
+              "$GITHUB_WORKSPACE/ipa-work/source"
+          else
+            mkdir -p "$GITHUB_WORKSPACE/ipa-work/direct"
+            python3 .github/scripts/ipa_inject.py extract-ipa \
+              "$input_path" \
+              "$GITHUB_WORKSPACE/ipa-work/direct"
+          fi
+      - name: Compile pinned insert_dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/insert-dylib-src"
+          git init "$tool_dir"
+          git -C "$tool_dir" remote add origin https://github.com/Tyilo/insert_dylib.git
+          git -C "$tool_dir" fetch --depth 1 origin ce8b08ccc71bf3dd832b5b0c3296284dd2940f86
+          git -C "$tool_dir" checkout --detach FETCH_HEAD
+          test "$(git -C "$tool_dir" rev-parse HEAD)" = ce8b08ccc71bf3dd832b5b0c3296284dd2940f86
+          xcrun --sdk macosx clang -O2 -Wall -Wextra \
+            "$tool_dir/insert_dylib/main.c" \
+            -o "$RUNNER_TEMP/insert_dylib"
+          "$RUNNER_TEMP/insert_dylib" 2>&1 | head -n 2 || true
+      - name: Patch encrypted AuthDylib with current server and app key
+        shell: bash
+        env:
+          AUTH_SERVER_URL: ${{ inputs.server_url }}
+          AUTH_APP_KEY: ${{ inputs.app_key }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/authdylib"
+          python3 .github/scripts/ipa_inject.py patch-auth-template \
+            templates/ios/AuthDylib_template.dylib \
+            "$RUNNER_TEMP/authdylib/AuthDylib.dylib" \
+            "$AUTH_SERVER_URL" \
+            "$AUTH_APP_KEY"
+          test -f "$RUNNER_TEMP/authdylib/AuthDylib.dylib"
+      - name: Validate direct IPA structure
+        if: inputs.source_kind == 'ipa'
+        shell: bash
+        run: |
+          set -euo pipefail
+          payload="$GITHUB_WORKSPACE/ipa-work/direct/Payload"
+          app_count="$(find "$payload" -maxdepth 1 -type d -name '*.app' | wc -l | tr -d ' ')"
+          test "$app_count" -eq 1 || { echo "Expected one app bundle"; exit 1; }
+          app="$(find "$payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          python3 .github/scripts/ipa_inject.py inspect-ipa \
+            "$app" \
+            --info-output "$RUNNER_TEMP/direct-ipa-info.json"
+          cat "$RUNNER_TEMP/direct-ipa-info.json"
+          python3 .github/scripts/ipa_inject.py strip-signature-metadata "$app"
+      - name: Build unsigned host app
+        if: inputs.source_kind == 'xcode'
+        shell: bash
+        env:
+          XCODE_PROJECT: ${{ inputs.xcode_project }}
+          XCODE_SCHEME: ${{ inputs.xcode_scheme }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          source_rel="ipa-work/source"
+          args=(--output-dir "$RUNNER_TEMP/base-app")
+          if [[ -n "$XCODE_PROJECT" ]]; then
+            args+=(--project "$source_rel/${XCODE_PROJECT#./}")
+          fi
+          if [[ -n "$XCODE_SCHEME" ]]; then
+            args+=(--scheme "$XCODE_SCHEME")
+          fi
+          if [[ -n "$BUNDLE_ID" ]]; then
+            args+=(--bundle-id "$BUNDLE_ID")
+          fi
+          iosforge --source-dir "$source_rel" build-app "${args[@]}" --unsigned
+          ipa_count="$(find "$RUNNER_TEMP/base-app" -maxdepth 1 -type f -name '*.ipa' | wc -l | tr -d ' ')"
+          test "$ipa_count" -eq 1 || { echo "Expected one unsigned IPA"; exit 1; }
+          find "$RUNNER_TEMP/base-app" -maxdepth 1 -type f -name '*.ipa' -print -quit > "$RUNNER_TEMP/base-ipa-path"
+      - name: Customize bundle, inject dylib, and repackage
+        shell: bash
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          SHORT_VERSION: ${{ inputs.short_version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$SOURCE_KIND" = "xcode" ]]; then
+            base_ipa="$(cat "$RUNNER_TEMP/base-ipa-path")"
+            stage="$RUNNER_TEMP/ipa-stage"
+            mkdir -p "$stage"
+            ditto -x -k "$base_ipa" "$stage"
+          else
+            stage="$GITHUB_WORKSPACE/ipa-work/direct"
+            test -d "$stage/Payload" || { echo "Direct IPA stage is missing"; exit 1; }
+          fi
+          app_count="$(find "$stage/Payload" -maxdepth 1 -type d -name '*.app' | wc -l | tr -d ' ')"
+          test "$app_count" -eq 1 || { echo "Expected one app bundle"; exit 1; }
+          app="$(find "$stage/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          metadata_args=()
+          [[ -z "$BUNDLE_ID" ]] || metadata_args+=(--bundle-id "$BUNDLE_ID")
+          [[ -z "$SHORT_VERSION" ]] || metadata_args+=(--short-version "$SHORT_VERSION")
+          [[ -z "$BUILD_NUMBER" ]] || metadata_args+=(--build-number "$BUILD_NUMBER")
+          if [[ -n "$APP_ICON_ASSET" ]]; then
+            metadata_args+=(--icon "$RUNNER_TEMP/ipa-input/$APP_ICON_ASSET")
+          fi
+          if [[ ${#metadata_args[@]} -gt 0 ]]; then
+            python3 .github/scripts/ipa_inject.py modify-bundle "$app" "${metadata_args[@]}" \
+              | tee "$RUNNER_TEMP/bundle-info.json"
+          else
+            python3 .github/scripts/ipa_inject.py modify-bundle "$app" \
+              | tee "$RUNNER_TEMP/bundle-info.json"
+          fi
+          executable="$(python3 .github/scripts/ipa_inject.py inject \
+            "$app" \
+            "$RUNNER_TEMP/authdylib/AuthDylib.dylib" \
+            "$RUNNER_TEMP/insert_dylib" \
+            --dylib-name "$DYLIB_NAME")"
+          otool -L "$executable" | grep -F "@executable_path/Frameworks/$DYLIB_NAME"
+          python3 .github/scripts/ipa_inject.py strip-macho-signatures "$app" \
+            | tee "$RUNNER_TEMP/macho-signatures-stripped.json"
+          python3 .github/scripts/ipa_inject.py verify-unsigned-macho "$app" \
+            | tee "$RUNNER_TEMP/macho-unsigned-verified.json"
+          mkdir -p "$RUNNER_TEMP/final"
+          output="$RUNNER_TEMP/final/$OUTPUT_NAME"
+          python3 .github/scripts/ipa_inject.py package-ipa "$stage/Payload" "$output"
+          executable_name="$(basename "$executable")"
+          echo "APP_EXECUTABLE_NAME=$executable_name" >> "$GITHUB_ENV"
+          python3 .github/scripts/ipa_inject.py verify-ipa "$output" \
+            --executable "$executable_name" \
+            --dylib-name "$DYLIB_NAME"
+          unzip -tq "$output"
+          shasum -a 256 "$output"
+      - name: Verify injected load command from final IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/final/$OUTPUT_NAME"
+          verify="$RUNNER_TEMP/final-verify"
+          mkdir -p "$verify"
+          ditto -x -k "$output" "$verify"
+          app="$(find "$verify/Payload" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app"
+          executable="$app/$APP_EXECUTABLE_NAME"
+          test -f "$executable"
+          otool -L "$executable" | grep -F "@executable_path/Frameworks/$DYLIB_NAME"
+          test -f "$(dirname "$executable")/Frameworks/$DYLIB_NAME"
+          python3 .github/scripts/ipa_inject.py verify-unsigned-macho "$app"
+          file "$executable" "$(dirname "$executable")/Frameworks/$DYLIB_NAME"
+          plutil -p "$app/Info.plist" | tee "$RUNNER_TEMP/final-info-plist.txt"
+      - name: Upload unsigned IPA to private release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/final/$OUTPUT_NAME"
+          size="$(stat -f%z "$output")"
+          sha="$(shasum -a 256 "$output" | awk '{print $1}')"
+          gh release upload "$RELEASE_TAG" "$output" --repo "$GITHUB_REPOSITORY" --clobber
+          {
+            echo "### IPA build complete"
+            echo
+            echo "- File: \`$OUTPUT_NAME\`"
+            echo "- Dylib: \`$DYLIB_NAME\`"
+            echo "- Bundle ID: \`${{ inputs.bundle_id }}\`"
+            echo "- Version: \`${{ inputs.short_version }}\`"
+            echo "- Build: \`${{ inputs.build_number }}\`"
+            echo "- Icon: \`$APP_ICON_ASSET\`"
+            echo "- Size: \`$size\` bytes"
+            echo "- SHA-256: \`$sha\`"
+            echo "- Signing: unsigned (all Mach-O embedded signatures removed)"
+          } >> "$GITHUB_STEP_SUMMARY"

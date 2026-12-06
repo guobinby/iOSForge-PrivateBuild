@@ -1,0 +1,257 @@
+name: GitHub Actions
+run-name: iOSForge · ${{ inputs.build_type || 'auto' }} · ${{ github.ref_name }} · ${{ inputs.request_id || github.run_number }}
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: auto 自动识别全部工程，或指定产物
+        required: true
+        default: auto
+        type: choice
+        options: [auto, dylib, deb, ipa]
+      xcode_project:
+        description: Xcode 工程路径（单工程可留空自动识别）
+        type: string
+        default: ''
+      source_directory:
+        description: 源码目录（网页上传后自动填写，留空搜索整个仓库）
+        type: string
+        default: ''
+      request_id:
+        description: 网页请求编号（自动填写，手动运行可留空）
+        type: string
+        default: ''
+      notify_email:
+        description: 构建完成后通过 GitHub 发送成功或失败邮件通知
+        required: false
+        type: boolean
+        default: true
+      xcode_scheme:
+        description: Scheme（唯一共享应用方案可留空）
+        type: string
+        default: ''
+      bundle_id:
+        description: IPA 包名 Bundle ID（留空沿用工程设置）
+        type: string
+        default: ''
+      ipa_signing:
+        description: unsigned 无证书（巨魔/后续自签）；signed 证书导出
+        type: choice
+        default: unsigned
+        options: [unsigned, signed]
+      export_options:
+        description: 仅 signed 模式需要的导出配置
+        type: string
+        default: ExportOptions.plist
+      server_url:
+        description: 固定授权服务器地址（允许 http://ios.m3a.cn 或 https://ios.m3a.cn）
+        type: string
+        default: https://ios.m3a.cn
+      app_key:
+        description: AuthDylib 使用的应用唯一标识
+        type: string
+        default: ''
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: iosforge-build-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  IOSFORGE_EXPECTED_VISIBILITY: ${{ github.event.repository.private && 'private' || 'public' }}
+jobs:
+  detect-source:
+    if: github.event_name == 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    name: Identify uploaded source
+    runs-on: ubuntu-latest
+    outputs:
+      plugin: ${{ steps.plan.outputs.plugin }}
+      app: ${{ steps.plan.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Register cleanup metadata
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IOSFORGE_REPOSITORY: ${{ github.repository }}
+          IOSFORGE_BRANCH: ${{ github.ref_name }}
+          IOSFORGE_RUN_ID: ${{ github.run_id }}
+          IOSFORGE_REQUEST_ID: ${{ inputs.request_id }}
+          IOSFORGE_BUILD_TYPE: ${{ inputs.build_type || 'auto' }}
+          IOSFORGE_SOURCE_DIRECTORY: ${{ inputs.source_directory }}
+          IOSFORGE_NOTIFY_VIA_GITHUB: ${{ inputs.notify_email }}
+        run: python .github/scripts/cleanup.py record
+      - name: Start cleanup timer for this build
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IOSFORGE_REPOSITORY: ${{ github.repository }}
+          IOSFORGE_BRANCH: ${{ github.ref_name }}
+          IOSFORGE_RUN_ID: ${{ github.run_id }}
+        run: python .github/scripts/cleanup.py activate
+      - name: Find projects
+        id: plan
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'auto' }}
+          XCODE_PROJECT: ${{ inputs.xcode_project }}
+          SOURCE_DIRECTORY: ${{ inputs.source_directory }}
+        run: python -m iosforge.ci plan --type "$BUILD_TYPE"
+  build-plugin:
+    name: Build iOS 15+ plugin
+    needs: detect-source
+    if: needs.detect-source.outputs.plugin == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ios
+        with:
+          xcode-version: ${{ vars.IOSFORGE_XCODE_VERSION || '16.4' }}
+          theos: 'true'
+      - name: Configure AuthDylib
+        if: inputs.build_type == 'dylib' || inputs.build_type == 'deb'
+        env:
+          AUTH_SERVER_URL: ${{ inputs.server_url }}
+          AUTH_APP_KEY: ${{ inputs.app_key }}
+          SOURCE_DIRECTORY: ${{ inputs.source_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$AUTH_SERVER_URL" in
+            http://ios.m3a.cn|https://ios.m3a.cn) ;;
+            *)
+              echo "Only http://ios.m3a.cn or https://ios.m3a.cn is allowed as the authorization server URL";
+              exit 1
+              ;;
+          esac
+          python3 - <<'PY'
+          import os
+          import base64
+          import re
+          from pathlib import Path
+
+          server_url = os.environ.get("AUTH_SERVER_URL", "").strip().rstrip("/")
+          app_key = os.environ.get("AUTH_APP_KEY", "").strip()
+          if not server_url or not app_key:
+              raise SystemExit("AuthDylib 构建缺少 server_url 或 app_key")
+          print(f"::add-mask::{app_key}")
+          source_root = Path(os.environ["SOURCE_DIRECTORY"])
+
+          def encrypted_slot(value: str) -> str:
+              keys = bytes((0x5A, 0x3C, 0x7E, 0x91, 0xB2, 0xD4, 0xF0, 0x1B))
+              plain = value.encode("utf-8")[:96].ljust(96, b"\0")
+              encrypted = bytes(byte ^ keys[index % len(keys)] for index, byte in enumerate(plain))
+              encoded = base64.b64encode(encrypted).decode("ascii")
+              if len(encoded) > 128:
+                  raise SystemExit("AuthDylib encrypted config exceeds 128 bytes")
+              return encoded.ljust(128, "_")
+
+          runtime_source = source_root / "AuthRuntimeConfig.m"
+          manager_source = source_root / "AuthManager.m"
+          if runtime_source.exists():
+              text = runtime_source.read_text(encoding="utf-8")
+              text, url_count = re.subn(
+                  r'"__ENCRYPTED_URL_PLACEHOLDER_128B_{1,}"',
+                  f'"{encrypted_slot(server_url)}"',
+                  text,
+              )
+              text, key_count = re.subn(
+                  r'"__ENCRYPTED_KEY_PLACEHOLDER_128B_{1,}"',
+                  f'"{encrypted_slot(app_key)}"',
+                  text,
+              )
+              if url_count != 1 or key_count != 1:
+                  raise SystemExit(f"AuthDylib 加密配置槽替换失败：{runtime_source}")
+              runtime_source.write_text(text, encoding="utf-8")
+              print(f"Configured encrypted runtime slots: {runtime_source}")
+          elif manager_source.exists():
+              text = manager_source.read_text(encoding="utf-8")
+              text = text.replace('@"__AUTH_SERVER_URL__"', f'@"{server_url}"')
+              text = text.replace('@"__AUTH_APP_KEY__"', f'@"{app_key}"')
+              if "__AUTH_SERVER_URL__" in text or "__AUTH_APP_KEY__" in text:
+                  raise SystemExit(f"AuthDylib 配置替换失败：{manager_source}")
+              manager_source.write_text(text, encoding="utf-8")
+              print(f"Configured legacy runtime constants: {manager_source}")
+          else:
+              raise SystemExit(f"AuthDylib 配置源文件不存在：{source_root}")
+          PY
+      - name: Compile and package
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'auto' }}
+          SOURCE_DIRECTORY: ${{ inputs.source_directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$BUILD_TYPE" in
+            dylib) iosforge --source-dir "$SOURCE_DIRECTORY" build-dylib --output-dir dist ;;
+            deb) iosforge --source-dir "$SOURCE_DIRECTORY" build-deb --output-dir dist ;;
+            auto) iosforge --source-dir "$SOURCE_DIRECTORY" build-tweak --output-dir dist ;;
+            *) echo "Unexpected plugin build type"; exit 1 ;;
+          esac
+      - name: Save actual plugin files to Download
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IOSFORGE_REPOSITORY: ${{ github.repository }}
+          IOSFORGE_BRANCH: ${{ github.ref_name }}
+          IOSFORGE_RUN_ID: ${{ github.run_id }}
+          IOSFORGE_REQUEST_ID: ${{ inputs.request_id }}
+          IOSFORGE_BUILD_TYPE: ${{ inputs.build_type || 'auto' }}
+          IOSFORGE_SOURCE_DIRECTORY: ${{ inputs.source_directory }}
+        run: python3 .github/scripts/publish_outputs.py --output-dir dist
+  build-ipa:
+    name: Build iOS 15+ IPA
+    needs: detect-source
+    if: needs.detect-source.outputs.app == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ios
+        with:
+          xcode-version: ${{ vars.IOSFORGE_XCODE_VERSION || '16.4' }}
+      - name: Build and package IPA
+        env:
+          SOURCE_DIRECTORY: ${{ inputs.source_directory }}
+          XCODE_PROJECT: ${{ inputs.xcode_project }}
+          XCODE_SCHEME: ${{ inputs.xcode_scheme }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          EXPORT_OPTIONS: ${{ inputs.export_options || 'ExportOptions.plist' }}
+          IPA_SIGNING: ${{ inputs.ipa_signing || 'unsigned' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--output-dir dist)
+          if [ -n "$XCODE_PROJECT" ]; then args+=(--project "$XCODE_PROJECT"); fi
+          if [ -n "$XCODE_SCHEME" ]; then args+=(--scheme "$XCODE_SCHEME"); fi
+          if [ -n "$BUNDLE_ID" ]; then args+=(--bundle-id "$BUNDLE_ID"); fi
+          case "$IPA_SIGNING" in
+            unsigned) args+=(--unsigned) ;;
+            signed) args+=(--export-options "$EXPORT_OPTIONS") ;;
+            *) echo "Unknown IPA signing mode"; exit 1 ;;
+          esac
+          iosforge --source-dir "$SOURCE_DIRECTORY" build-app "${args[@]}"
+      - name: Save actual IPA file to Download
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IOSFORGE_REPOSITORY: ${{ github.repository }}
+          IOSFORGE_BRANCH: ${{ github.ref_name }}
+          IOSFORGE_RUN_ID: ${{ github.run_id }}
+          IOSFORGE_REQUEST_ID: ${{ inputs.request_id }}
+          IOSFORGE_BUILD_TYPE: ${{ inputs.build_type || 'auto' }}
+          IOSFORGE_SOURCE_DIRECTORY: ${{ inputs.source_directory }}
+        run: python3 .github/scripts/publish_outputs.py --output-dir dist
