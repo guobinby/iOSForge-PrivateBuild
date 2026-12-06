@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "run_id": 47524378574,
+  "repository": "guobinby/iOSForge-PrivateBuild",
+  "branch": "main",
+  "request_id": "JAILBREAK-dylib-20261205",
+  "build_type": "dylib",
+  "notify_via_github": false,
+  "created_at": "2026-12-05T13:19:42Z",
+  "source": null,
+  "outputs": []
+}

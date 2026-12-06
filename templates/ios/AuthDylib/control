@@ -1,0 +1,9 @@
+Package: com.iosforge.authdylib
+Name: AuthDylib
+Version: 1.0.1
+Architecture: iphoneos-arm64
+Description: iOS authorization library
+Maintainer: iOSForge
+Author: iOSForge
+Section: Tweaks
+Depends: mobilesubstrate

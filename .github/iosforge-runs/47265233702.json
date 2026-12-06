@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "run_id": 47265233702,
+  "repository": "guobinby/iOSForge-PrivateBuild",
+  "branch": "main",
+  "request_id": "DEFAULT-20261204121531-6ba36c",
+  "build_type": "dylib",
+  "notify_via_github": false,
+  "created_at": "2026-12-04T04:15:47Z",
+  "source": null,
+  "outputs": [
+    {
+      "path": "sources/Download/AuthDylib.dylib",
+      "sha": "fbc9822f34f6ec8d862b1bfefa1e271769e803d5"
+    }
+  ],
+  "status": "success",
+  "completed_at": "2026-12-04T04:16:27Z"
+}

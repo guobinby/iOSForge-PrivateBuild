@@ -1,0 +1,54 @@
+# AuthDylib Linux 编译 Makefile
+# 直接使用 iOS 工具链，不依赖 Theos 的模块系统
+
+THEOS ?= /root/theos
+SDK_PATH = $(THEOS)/sdks/iPhoneOS18.1.sdk
+TOOLCHAIN = $(THEOS)/toolchain/linux/iphone/bin
+
+CC = $(TOOLCHAIN)/clang
+LDID = /usr/local/bin/ldid
+
+# 架构设置 - 只用 arm64 避免兼容问题
+ARCH = arm64
+MIN_IOS = 14.0
+
+# 源文件
+SOURCES = Main.m AuthManager.m AuthAPI.m AuthAlert.m DeviceInfo.m
+
+# 编译标志 - 禁用 modules 避免 SDK 版本问题
+CFLAGS = -arch $(ARCH) \
+         -isysroot $(SDK_PATH) \
+         -miphoneos-version-min=$(MIN_IOS) \
+         -fobjc-arc \
+         -fno-modules \
+         -Wno-unused-command-line-argument \
+         -DTARGET_OS_IPHONE=1
+
+# 链接标志
+LDFLAGS = -arch $(ARCH) \
+          -isysroot $(SDK_PATH) \
+          -dynamiclib \
+          -framework UIKit \
+          -framework Foundation \
+          -framework Security \
+          -lobjc
+
+# 输出
+OUTPUT = AuthDylib.dylib
+
+all: $(OUTPUT)
+
+$(OUTPUT): $(SOURCES)
+	@echo "=== 编译 AuthDylib (Linux) ==="
+	@echo "SDK: $(SDK_PATH)"
+	@echo "工具链: $(TOOLCHAIN)"
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $(OUTPUT) $(SOURCES)
+	@echo "=== 签名 ==="
+	$(LDID) -S $(OUTPUT) || echo "ldid 签名跳过"
+	@echo "=== 完成 ==="
+	@ls -la $(OUTPUT)
+
+clean:
+	rm -f $(OUTPUT)
+
+.PHONY: all clean
