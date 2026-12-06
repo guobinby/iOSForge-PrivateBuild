@@ -55,11 +55,13 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
     self.view.accessibilityViewIsModal = YES;
     self.visualState = AuthAlertVisualStateResult;
 
-    UIBlurEffect *effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+    UIBlurEffect *effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleLight];
     self.panelView = [[UIVisualEffectView alloc] initWithEffect:effect];
     self.panelView.translatesAutoresizingMaskIntoConstraints = NO;
     self.panelView.layer.cornerRadius = 14.0;
     self.panelView.layer.masksToBounds = YES;
+    self.panelView.contentView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.94];
+    self.panelView.contentView.userInteractionEnabled = YES;
     [self.view addSubview:self.panelView];
 
     UIStackView *stack = [[UIStackView alloc] init];
@@ -71,22 +73,23 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
 
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
-    self.titleLabel.textColor = [UIColor labelColor];
+    self.titleLabel.textColor = [UIColor colorWithWhite:0.08 alpha:1.0];
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
     self.titleLabel.numberOfLines = 0;
 
     self.messageLabel = [[UILabel alloc] init];
     self.messageLabel.font = [UIFont systemFontOfSize:14.0];
-    self.messageLabel.textColor = [UIColor secondaryLabelColor];
+    self.messageLabel.textColor = [UIColor colorWithWhite:0.32 alpha:1.0];
     self.messageLabel.textAlignment = NSTextAlignmentCenter;
     self.messageLabel.numberOfLines = 0;
 
     self.textField = [[UITextField alloc] init];
     self.textField.delegate = self;
     self.textField.borderStyle = UITextBorderStyleRoundedRect;
-    self.textField.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.textField.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
     self.textField.font = [UIFont systemFontOfSize:16.0];
-    self.textField.textColor = [UIColor labelColor];
+    self.textField.textColor = [UIColor blackColor];
+    self.textField.tintColor = [UIColor systemBlueColor];
     self.textField.clearButtonMode = UITextFieldViewModeWhileEditing;
     self.textField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
     self.textField.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -96,11 +99,16 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
              forControlEvents:UIControlEventEditingChanged];
     [self.textField.heightAnchor constraintEqualToConstant:44.0].active = YES;
 
-    self.primaryButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.primaryButton.backgroundColor = [UIColor systemBlueColor];
     self.primaryButton.layer.cornerRadius = 8.0;
     self.primaryButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
+    self.primaryButton.tintColor = [UIColor whiteColor];
     [self.primaryButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.primaryButton setTitleColor:[UIColor whiteColor] forState:UIControlStateHighlighted];
+    [self.primaryButton setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.88]
+                             forState:UIControlStateDisabled];
     [self.primaryButton addTarget:self
                            action:@selector(primaryButtonTapped:)
                  forControlEvents:UIControlEventTouchUpInside];
@@ -165,6 +173,7 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
                     placeholder:(NSString *)placeholder
                      primaryTitle:(NSString *)primaryTitle
                    onInputSubmit:(void (^)(NSString *cardKey))onInputSubmit {
+    [self loadViewIfNeeded];
     self.visualState = AuthAlertVisualStateInput;
     self.busy = NO;
     self.onInputSubmit = onInputSubmit;
@@ -179,9 +188,10 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
     self.textField.enabled = YES;
     self.textField.text = nil;
     self.textField.placeholder = placeholder.length > 0 ? placeholder : @"请输入卡密";
-    self.primaryButton.enabled = NO;
-    self.primaryButton.alpha = 0.55;
+    self.primaryButton.enabled = YES;
+    self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:self.primaryButtonTitle forState:UIControlStateNormal];
+    self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
     self.secondaryButton.hidden = YES;
 
     if (self.isViewLoaded && self.view.window) {
@@ -198,6 +208,7 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
                   primaryAction:(void (^)(void))primaryAction
                    secondaryTitle:(NSString *)secondaryTitle
                  secondaryAction:(void (^)(void))secondaryAction {
+    [self loadViewIfNeeded];
     self.visualState = AuthAlertVisualStateResult;
     self.busy = NO;
     self.onInputSubmit = nil;
@@ -220,16 +231,17 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
 - (void)setBusy:(BOOL)busy {
     _busy = busy;
     self.textField.enabled = !busy;
-    self.primaryButton.enabled = !busy && self.textField.text.length > 0;
+    self.primaryButton.enabled = !busy;
     self.primaryButton.alpha = self.primaryButton.enabled ? 1.0 : 0.55;
     [self.primaryButton setTitle:busy ? @"验证中..." : self.primaryButtonTitle
                         forState:UIControlStateNormal];
+    self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
 }
 
 - (void)textFieldChanged:(UITextField *)textField {
     if (self.busy) return;
-    self.primaryButton.enabled = textField.text.length > 0;
-    self.primaryButton.alpha = self.primaryButton.enabled ? 1.0 : 0.55;
+    self.primaryButton.enabled = YES;
+    self.primaryButton.alpha = 1.0;
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -247,7 +259,11 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
 
     NSString *cardKey = [self.textField.text stringByTrimmingCharactersInSet:
                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (cardKey.length == 0 || !self.onInputSubmit) return;
+    if (cardKey.length == 0) {
+        [self.textField becomeFirstResponder];
+        return;
+    }
+    if (!self.onInputSubmit) return;
 
     self.busy = YES;
     self.onInputSubmit(cardKey);
