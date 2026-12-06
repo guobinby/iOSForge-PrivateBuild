@@ -1,17 +1,41 @@
+//
+//  AuthManager.m
+//  AuthDylib - 授权流程管理器
+//
+
 #import "AuthManager.h"
 
-#import "DeviceInfo.h"
-#import "AuthAPI.h"
 #import "AuthAlert.h"
+#import "AuthAPI.h"
 #import "AuthRuntimeConfig.h"
+#import "DeviceInfo.h"
 
 @interface AuthManager ()
+
 @property (nonatomic, copy) NSString *deviceID;
+@property (nonatomic, strong) AuthConfigResponse *config;
 @property (nonatomic, assign) NSInteger heartbeatInterval;
 @property (nonatomic, strong) NSTimer *heartbeatTimer;
+@property (nonatomic, assign) BOOL heartbeatInFlight;
+@property (nonatomic, assign) NSUInteger authGeneration;
 @property (nonatomic, assign) NSUInteger verifyGeneration;
 @property (nonatomic, strong) dispatch_block_t verifyTimeoutWorkItem;
+
+- (void)startAuthOnMainThread;
+- (void)fetchConfigForGeneration:(NSUInteger)generation;
+- (void)checkStatusForGeneration:(NSUInteger)generation;
+- (void)showInput;
+- (void)showStatusForResponse:(AuthStatusResponse *)response;
+- (void)showBlockingErrorWithTitle:(NSString *)title
+                            message:(NSString *)message
+                           retry:(dispatch_block_t)retry;
+- (void)completeAuthorization;
+- (void)verify:(NSString *)cardKey;
 - (void)cancelVerifyTimeout;
+- (void)startHeartbeat;
+- (void)stopHeartbeat;
+- (void)heartbeatCheck;
+
 @end
 
 @implementation AuthManager
@@ -27,121 +51,307 @@
 
 - (instancetype)init {
     self = [super init];
-    if (self) { _heartbeatInterval = 60; }
+    if (self) {
+        _heartbeatInterval = 60;
+    }
     return self;
 }
 
 - (void)startAuth {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf startAuthOnMainThread];
+        });
+        return;
+    }
+    [self startAuthOnMainThread];
+}
+
+- (void)startAuthOnMainThread {
+    self.authGeneration += 1;
+    self.verifyGeneration += 1;
+    [self cancelVerifyTimeout];
+    [self stopHeartbeat];
+
     self.deviceID = [DeviceInfo getUDID];
-    [self fetchConfig];
+    self.heartbeatInFlight = NO;
+    [[AuthAlert shared] dismiss];
+    [[AuthAlert shared] showLoadingWithTitle:@"授权验证"
+                                     message:@"正在检查授权..."];
+    [self fetchConfigForGeneration:self.authGeneration];
 }
 
-- (void)fetchConfig {
-    __weak typeof(self) ws = self;
-    [[AuthAPI shared] getAppConfig:[AuthRuntimeConfig serverURL] appKey:[AuthRuntimeConfig appKey] completion:^(AuthConfigResponse *resp, NSString *err) {
-        if (err) { [[AuthAlert shared] showConfigError:err]; return; }
-        self.heartbeatInterval = resp.heartbeat > 0 ? resp.heartbeat : 60;
-        [AuthAlert shared].title = resp.popupTitle;
-        [AuthAlert shared].content = resp.popupContent;
-        [AuthAlert shared].notice = resp.notice;
-        [AuthAlert shared].placeholder = resp.popupPlaceholder;
-        [self checkStatus];
+- (void)fetchConfigForGeneration:(NSUInteger)generation {
+    if (generation != self.authGeneration) return;
+
+    __weak typeof(self) weakSelf = self;
+    [[AuthAPI shared] getAppConfig:[AuthRuntimeConfig serverURL]
+                            appKey:[AuthRuntimeConfig appKey]
+                        completion:^(AuthConfigResponse *response, NSString *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.authGeneration) return;
+
+        if (error.length > 0) {
+            [strongSelf showBlockingErrorWithTitle:@"连接服务器失败"
+                                            message:error
+                                              retry:^{
+                [weakSelf fetchConfigForGeneration:generation];
+            }];
+            return;
+        }
+        if (!response) {
+            [strongSelf showBlockingErrorWithTitle:@"连接服务器失败"
+                                            message:@"服务器没有返回应用配置"
+                                              retry:^{
+                [weakSelf fetchConfigForGeneration:generation];
+            }];
+            return;
+        }
+
+        strongSelf.config = response;
+        strongSelf.heartbeatInterval = response.heartbeat > 0 ? response.heartbeat : 60;
+        [strongSelf checkStatusForGeneration:generation];
     }];
-    [AuthAlert shared].onRetry = ^{
-        [ws fetchConfig];
-    };
 }
 
-- (void)checkStatus {
-    [[AuthAPI shared] checkAuthStatus:[AuthRuntimeConfig serverURL] appKey:[AuthRuntimeConfig appKey] deviceID:self.deviceID completion:^(AuthStatusResponse *resp, NSString *err) {
-        if (err) { [self showInput]; return; }
-        if (resp.authorized) { [self showSuccess:resp]; }
-        else if (resp.frozen) { [[AuthAlert shared] showFrozenWithReason:resp.reason]; }
-        else if (resp.banned) { [[AuthAlert shared] showBannedWithReason:resp.reason]; }
-        else if (resp.expired) { [[AuthAlert shared] showExpired]; }
-        else { [self showInput]; }
+- (void)checkStatusForGeneration:(NSUInteger)generation {
+    if (generation != self.authGeneration) return;
+
+    [[AuthAlert shared] showLoadingWithTitle:@"授权验证"
+                                     message:@"正在检查授权..."];
+    __weak typeof(self) weakSelf = self;
+    [[AuthAPI shared] checkAuthStatus:[AuthRuntimeConfig serverURL]
+                               appKey:[AuthRuntimeConfig appKey]
+                             deviceID:self.deviceID ?: @""
+                           completion:^(AuthStatusResponse *response, NSString *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.authGeneration) return;
+
+        if (error.length > 0) {
+            [strongSelf showBlockingErrorWithTitle:@"检查授权失败"
+                                            message:error
+                                              retry:^{
+                [weakSelf checkStatusForGeneration:generation];
+            }];
+            return;
+        }
+        if (!response) {
+            [strongSelf showBlockingErrorWithTitle:@"检查授权失败"
+                                            message:@"服务器没有返回授权状态"
+                                              retry:^{
+                [weakSelf checkStatusForGeneration:generation];
+            }];
+            return;
+        }
+
+        if (response.authorized) {
+            [strongSelf completeAuthorization];
+            return;
+        }
+
+        if (response.frozen || response.banned || response.expired) {
+            [strongSelf showStatusForResponse:response];
+            return;
+        }
+
+        [strongSelf showInput];
+    }];
+}
+
+- (void)showStatusForResponse:(AuthStatusResponse *)response {
+    NSString *title = @"授权验证";
+    NSString *message = @"当前设备尚未授权";
+
+    if (response.frozen) {
+        title = @"授权已冻结";
+        message = response.reason.length > 0 ? response.reason : @"当前卡密已被冻结";
+    } else if (response.banned) {
+        title = @"授权已封禁";
+        message = response.reason.length > 0 ? response.reason : @"当前设备已被封禁";
+    } else if (response.expired) {
+        title = @"授权已过期";
+        message = response.expireDate.length > 0
+            ? [NSString stringWithFormat:@"授权已于 %@ 过期", response.expireDate]
+            : @"当前卡密已过期";
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [[AuthAlert shared] showBlockingMessageWithTitle:title
+                                             message:message
+                                         buttonTitle:@"重新验证"
+                                              action:^{
+        [weakSelf showInput];
     }];
 }
 
 - (void)showInput {
-    __weak typeof(self) ws = self;
-    [AuthAlert shared].onVerify = ^(NSString *key) { [ws verify:key]; };
-    [[AuthAlert shared] showInputAlert];
+    AuthConfigResponse *config = self.config;
+    __weak typeof(self) weakSelf = self;
+    [AuthAlert shared].onVerify = ^(NSString *cardKey) {
+        [weakSelf verify:cardKey];
+    };
+    [[AuthAlert shared] showInputWithTitle:config.popupTitle.length > 0 ? config.popupTitle : @"授权验证"
+                                   message:config.popupContent ?: @""
+                               placeholder:config.popupPlaceholder.length > 0 ? config.popupPlaceholder : @"请输入卡密"
+                                    notice:config.notice ?: @""];
 }
 
-- (void)verify:(NSString *)key {
+- (void)showBlockingErrorWithTitle:(NSString *)title
+                            message:(NSString *)message
+                              retry:(dispatch_block_t)retry {
+    __weak typeof(self) weakSelf = self;
+    [[AuthAlert shared] showBlockingMessageWithTitle:title
+                                             message:message.length > 0 ? message : @"未知错误"
+                                         buttonTitle:@"重试"
+                                              action:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (retry) retry();
+    }];
+}
+
+- (void)completeAuthorization {
+    self.verifyGeneration += 1;
+    [self cancelVerifyTimeout];
+    [[AuthAlert shared] dismiss];
+    [self startHeartbeat];
+}
+
+- (void)verify:(NSString *)cardKey {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf verify:cardKey];
+        });
+        return;
+    }
+
+    NSString *trimmedCardKey = [cardKey ?: @"" stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmedCardKey.length == 0) {
+        [[AuthAlert shared] showInputError:@"请输入卡密"];
+        return;
+    }
+
     NSUInteger generation = ++self.verifyGeneration;
     [self cancelVerifyTimeout];
-    __weak typeof(self) ws = self;
+    [[AuthAlert shared] setBusy:YES];
+
+    __weak typeof(self) weakSelf = self;
     dispatch_block_t timeoutWorkItem = dispatch_block_create(0, ^{
-        if (generation != ws.verifyGeneration) return;
-        ws.verifyGeneration += 1;
-        ws.verifyTimeoutWorkItem = nil;
-        [[AuthAlert shared] showError:@"验证请求超时，请检查网络后重试"];
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.verifyGeneration) return;
+        strongSelf.verifyGeneration += 1;
+        strongSelf.verifyTimeoutWorkItem = nil;
+        [[AuthAlert shared] showInputError:@"验证请求超时，请检查网络后重试"];
     });
     self.verifyTimeoutWorkItem = timeoutWorkItem;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), timeoutWorkItem);
 
-    [[AuthAPI shared] verifyCard:[AuthRuntimeConfig serverURL] appKey:[AuthRuntimeConfig appKey] deviceID:self.deviceID cardKey:key completion:^(AuthVerifyResponse *resp, NSString *err) {
-        if (generation != self.verifyGeneration) return;
-        [self cancelVerifyTimeout];
-        if (err.length > 0) {
-            [[AuthAlert shared] showError:err];
+    [[AuthAPI shared] verifyCard:[AuthRuntimeConfig serverURL]
+                          appKey:[AuthRuntimeConfig appKey]
+                        deviceID:self.deviceID ?: @""
+                         cardKey:trimmedCardKey
+                      completion:^(AuthVerifyResponse *response, NSString *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.verifyGeneration) return;
+
+        [strongSelf cancelVerifyTimeout];
+        if (error.length > 0) {
+            [[AuthAlert shared] showInputError:error];
             return;
         }
-        if (!resp) {
-            [[AuthAlert shared] showError:@"服务器无响应"];
+        if (!response) {
+            [[AuthAlert shared] showInputError:@"服务器没有返回验证结果"];
             return;
         }
-        if (resp.success) {
-            [[AuthAlert shared] showSuccessWithExpireDate:resp.expireDate
-                                            activateDate:resp.activateDate
-                                               totalDays:resp.totalDays
-                                              remainDays:resp.remainDays];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ [self startHB]; });
-        } else {
-            NSString *detail = [resp.message stringByTrimmingCharactersInSet:
-                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (detail.length == 0) detail = @"卡密错误";
-            [[AuthAlert shared] showCardError:detail];
+        if (response.success) {
+            [strongSelf completeAuthorization];
+            return;
         }
+
+        NSString *message = [response.message ?: @"" stringByTrimmingCharactersInSet:
+                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [[AuthAlert shared] showInputError:message.length > 0 ? message : @"卡密错误"];
     }];
 }
 
 - (void)cancelVerifyTimeout {
-    [self.verifyTimeoutWorkItem cancel];
-    self.verifyTimeoutWorkItem = nil;
+    if (self.verifyTimeoutWorkItem) {
+        dispatch_block_cancel(self.verifyTimeoutWorkItem);
+        self.verifyTimeoutWorkItem = nil;
+    }
 }
 
-- (void)showSuccess:(AuthStatusResponse *)s {
-    [[AuthAlert shared] showSuccessWithExpireDate:s.expireDate
-                                    activateDate:s.activateDate
-                                       totalDays:s.totalDays
-                                      remainDays:s.remainDays
-                                  allowSwitchCard:YES];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ [self startHB]; });
-}
+- (void)startHeartbeat {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf startHeartbeat];
+        });
+        return;
+    }
 
-- (void)startHB {
-    [self stopHB];
-    self.heartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:self.heartbeatInterval target:self selector:@selector(hbCheck) userInfo:nil repeats:YES];
+    [self stopHeartbeat];
+    self.heartbeatInFlight = NO;
+    NSTimeInterval interval = self.heartbeatInterval > 0 ? self.heartbeatInterval : 60;
+    self.heartbeatTimer = [NSTimer scheduledTimerWithTimeInterval:interval
+                                                          target:self
+                                                        selector:@selector(heartbeatCheck)
+                                                        userInfo:nil
+                                                         repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.heartbeatTimer forMode:NSRunLoopCommonModes];
 }
 
-- (void)stopHB { if (self.heartbeatTimer) { [self.heartbeatTimer invalidate]; self.heartbeatTimer = nil; } }
+- (void)stopHeartbeat {
+    if (self.heartbeatTimer) {
+        [self.heartbeatTimer invalidate];
+        self.heartbeatTimer = nil;
+    }
+    self.heartbeatInFlight = NO;
+}
 
-- (void)hbCheck {
-    [[AuthAPI shared] checkAuthStatus:[AuthRuntimeConfig serverURL] appKey:[AuthRuntimeConfig appKey] deviceID:self.deviceID completion:^(AuthStatusResponse *resp, NSString *err) {
-        if (err) return;
-        if (!resp.authorized) {
-            [self stopHB];
-            if (resp.frozen) [[AuthAlert shared] showFrozenWithReason:resp.reason];
-            else if (resp.banned) [[AuthAlert shared] showBannedWithReason:resp.reason];
-            else if (resp.expired) [[AuthAlert shared] showExpired];
-            else [self showInput];
+- (void)heartbeatCheck {
+    if (self.heartbeatInFlight) return;
+    self.heartbeatInFlight = YES;
+
+    NSUInteger generation = self.authGeneration;
+    __weak typeof(self) weakSelf = self;
+    [[AuthAPI shared] checkAuthStatus:[AuthRuntimeConfig serverURL]
+                               appKey:[AuthRuntimeConfig appKey]
+                             deviceID:self.deviceID ?: @""
+                           completion:^(AuthStatusResponse *response, NSString *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.authGeneration) return;
+        strongSelf.heartbeatInFlight = NO;
+
+        if (error.length > 0) {
+            [strongSelf stopHeartbeat];
+            [strongSelf showBlockingErrorWithTitle:@"授权连接中断"
+                                            message:error
+                                              retry:^{
+                [weakSelf checkStatusForGeneration:generation];
+            }];
+            return;
+        }
+        if (!response) {
+            [strongSelf stopHeartbeat];
+            [strongSelf showBlockingErrorWithTitle:@"授权连接中断"
+                                            message:@"服务器没有返回授权状态"
+                                              retry:^{
+                [weakSelf checkStatusForGeneration:generation];
+            }];
+            return;
+        }
+        if (response.authorized) return;
+
+        [strongSelf stopHeartbeat];
+        if (response.frozen || response.banned || response.expired) {
+            [strongSelf showStatusForResponse:response];
+        } else {
+            [strongSelf showInput];
         }
     }];
 }

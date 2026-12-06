@@ -1,149 +1,152 @@
 //
 //  AuthAlert.m
-//  AuthDylib - 不中断宿主生命周期的授权遮罩
+//  AuthDylib - 单实例授权遮罩
 //
 
 #import "AuthAlert.h"
+#import <UIKit/UIKit.h>
 
-typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
-    AuthAlertVisualStateInput,
-    AuthAlertVisualStateResult
-};
+@interface AuthOverlayView : UIView <UITextFieldDelegate>
 
-@interface AuthAlertViewController : UIViewController
+@property (nonatomic, copy) void (^onSubmit)(NSString *cardKey);
 
-@property (nonatomic, copy) void (^onInputSubmit)(NSString *cardKey);
-@property (nonatomic, copy) void (^onPrimaryAction)(void);
-@property (nonatomic, copy) void (^onSecondaryAction)(void);
-@property (nonatomic, assign) AuthAlertVisualState visualState;
-@property (nonatomic, assign) BOOL busy;
-
-- (void)configureInputWithTitle:(NSString *)title
-                        message:(NSString *)message
-                    placeholder:(NSString *)placeholder
-                     primaryTitle:(NSString *)primaryTitle
-                   onInputSubmit:(void (^)(NSString *cardKey))onInputSubmit;
-
-- (void)configureResultWithTitle:(NSString *)title
-                         message:(NSString *)message
-                    primaryTitle:(NSString *)primaryTitle
-                  primaryAction:(void (^)(void))primaryAction
-                  secondaryTitle:(NSString *)secondaryTitle
-                 secondaryAction:(void (^)(void))secondaryAction;
+- (void)showLoadingWithTitle:(NSString *)title message:(NSString *)message;
+- (void)showInputWithTitle:(NSString *)title
+                   message:(NSString *)message
+               placeholder:(NSString *)placeholder
+                    notice:(NSString *)notice;
+- (void)showInputError:(NSString *)message;
+- (void)setBusy:(BOOL)busy;
+- (void)showMessageWithTitle:(NSString *)title
+                     message:(NSString *)message
+                 buttonTitle:(NSString *)buttonTitle
+                      action:(void (^)(void))action;
+- (void)attachToWindow:(UIWindow *)window;
 
 @end
 
-@interface AuthAlertViewController () <UITextFieldDelegate>
+@interface AuthOverlayView ()
 
-@property (nonatomic, strong) UIVisualEffectView *panelView;
+@property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *messageLabel;
+@property (nonatomic, strong) UILabel *errorLabel;
 @property (nonatomic, strong) UITextField *textField;
 @property (nonatomic, strong) UIButton *primaryButton;
-@property (nonatomic, strong) UIButton *secondaryButton;
 @property (nonatomic, strong) NSLayoutConstraint *panelCenterYConstraint;
-@property (nonatomic, copy) NSString *primaryButtonTitle;
+@property (nonatomic, strong) NSLayoutConstraint *textFieldHeightConstraint;
+@property (nonatomic, strong) NSArray<NSLayoutConstraint *> *windowConstraints;
+@property (nonatomic, copy) void (^primaryAction)(void);
+@property (nonatomic, assign) BOOL inputMode;
+@property (nonatomic, assign) BOOL busy;
 
 @end
 
-@implementation AuthAlertViewController
+@implementation AuthOverlayView
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
 
-    self.view.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.46];
-    self.view.accessibilityViewIsModal = YES;
-    self.visualState = AuthAlertVisualStateResult;
+    self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.42];
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.accessibilityViewIsModal = YES;
 
-    UIBlurEffect *effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleLight];
-    self.panelView = [[UIVisualEffectView alloc] initWithEffect:effect];
+    self.panelView = [[UIView alloc] init];
     self.panelView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.panelView.layer.cornerRadius = 14.0;
+    self.panelView.backgroundColor = [UIColor systemBackgroundColor];
+    self.panelView.layer.cornerRadius = 12.0;
     self.panelView.layer.masksToBounds = YES;
-    self.panelView.contentView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.94];
-    self.panelView.contentView.userInteractionEnabled = YES;
-    [self.view addSubview:self.panelView];
+    [self addSubview:self.panelView];
 
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentFill;
-    stack.spacing = 14.0;
+    stack.spacing = 12.0;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.panelView.contentView addSubview:stack];
+    [self.panelView addSubview:stack];
 
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.font = [UIFont systemFontOfSize:18.0 weight:UIFontWeightSemibold];
-    self.titleLabel.textColor = [UIColor colorWithWhite:0.08 alpha:1.0];
+    self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
     self.titleLabel.numberOfLines = 0;
 
     self.messageLabel = [[UILabel alloc] init];
     self.messageLabel.font = [UIFont systemFontOfSize:14.0];
-    self.messageLabel.textColor = [UIColor colorWithWhite:0.32 alpha:1.0];
+    self.messageLabel.textColor = [UIColor secondaryLabelColor];
     self.messageLabel.textAlignment = NSTextAlignmentCenter;
     self.messageLabel.numberOfLines = 0;
+
+    self.errorLabel = [[UILabel alloc] init];
+    self.errorLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    self.errorLabel.textColor = [UIColor systemRedColor];
+    self.errorLabel.textAlignment = NSTextAlignmentCenter;
+    self.errorLabel.numberOfLines = 0;
+    self.errorLabel.hidden = YES;
 
     self.textField = [[UITextField alloc] init];
     self.textField.delegate = self;
     self.textField.borderStyle = UITextBorderStyleRoundedRect;
-    self.textField.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
-    self.textField.font = [UIFont systemFontOfSize:16.0];
-    self.textField.textColor = [UIColor blackColor];
+    self.textField.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.textField.textColor = [UIColor labelColor];
     self.textField.tintColor = [UIColor systemBlueColor];
+    self.textField.font = [UIFont systemFontOfSize:16.0];
     self.textField.clearButtonMode = UITextFieldViewModeWhileEditing;
     self.textField.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
     self.textField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.textField.spellCheckingType = UITextSpellCheckingTypeNo;
     self.textField.returnKeyType = UIReturnKeyDone;
     [self.textField addTarget:self
                        action:@selector(textFieldChanged:)
              forControlEvents:UIControlEventEditingChanged];
-    [self.textField.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    self.textFieldHeightConstraint =
+        [self.textField.heightAnchor constraintEqualToConstant:46.0];
+    self.textFieldHeightConstraint.active = YES;
 
     self.primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.primaryButton.backgroundColor = [UIColor systemBlueColor];
     self.primaryButton.layer.cornerRadius = 8.0;
-    self.primaryButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    self.primaryButton.titleLabel.font = [UIFont systemFontOfSize:16.0
+                                                       weight:UIFontWeightSemibold];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
-    self.primaryButton.tintColor = [UIColor whiteColor];
-    [self.primaryButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [self.primaryButton setTitleColor:[UIColor whiteColor] forState:UIControlStateHighlighted];
+    [self.primaryButton setTitleColor:[UIColor whiteColor]
+                             forState:UIControlStateNormal];
+    [self.primaryButton setTitleColor:[UIColor whiteColor]
+                             forState:UIControlStateHighlighted];
     [self.primaryButton setTitleColor:[UIColor colorWithWhite:1.0 alpha:0.88]
                              forState:UIControlStateDisabled];
     [self.primaryButton addTarget:self
                            action:@selector(primaryButtonTapped:)
                  forControlEvents:UIControlEventTouchUpInside];
-    [self.primaryButton.heightAnchor constraintEqualToConstant:46.0].active = YES;
-
-    self.secondaryButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.secondaryButton.titleLabel.font = [UIFont systemFontOfSize:15.0];
-    [self.secondaryButton setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
-    [self.secondaryButton addTarget:self
-                             action:@selector(secondaryButtonTapped:)
-                   forControlEvents:UIControlEventTouchUpInside];
-    [self.secondaryButton.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    [self.primaryButton.heightAnchor constraintEqualToConstant:48.0].active = YES;
 
     [stack addArrangedSubview:self.titleLabel];
     [stack addArrangedSubview:self.messageLabel];
+    [stack addArrangedSubview:self.errorLabel];
     [stack addArrangedSubview:self.textField];
     [stack addArrangedSubview:self.primaryButton];
-    [stack addArrangedSubview:self.secondaryButton];
 
-    UILayoutGuide *safeArea = self.view.safeAreaLayoutGuide;
-    self.panelCenterYConstraint = [self.panelView.centerYAnchor constraintEqualToAnchor:safeArea.centerYAnchor];
-    NSLayoutConstraint *panelWidth = [self.panelView.widthAnchor constraintEqualToAnchor:safeArea.widthAnchor
-                                                                           multiplier:0.86];
-    panelWidth.priority = UILayoutPriorityDefaultHigh;
+    UILayoutGuide *safeArea = self.safeAreaLayoutGuide;
+    self.panelCenterYConstraint =
+        [self.panelView.centerYAnchor constraintEqualToAnchor:safeArea.centerYAnchor];
+    NSLayoutConstraint *panelWidth =
+        [self.panelView.widthAnchor constraintEqualToAnchor:safeArea.widthAnchor
+                                                 multiplier:0.86];
+    panelWidth.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
         [self.panelView.centerXAnchor constraintEqualToAnchor:safeArea.centerXAnchor],
         self.panelCenterYConstraint,
-        [self.panelView.leadingAnchor constraintGreaterThanOrEqualToAnchor:safeArea.leadingAnchor constant:24.0],
-        [self.panelView.trailingAnchor constraintLessThanOrEqualToAnchor:safeArea.trailingAnchor constant:-24.0],
-        [self.panelView.widthAnchor constraintLessThanOrEqualToConstant:340.0],
+        [self.panelView.leadingAnchor constraintGreaterThanOrEqualToAnchor:safeArea.leadingAnchor
+                                                                  constant:24.0],
+        [self.panelView.trailingAnchor constraintLessThanOrEqualToAnchor:safeArea.trailingAnchor
+                                                                 constant:-24.0],
+        [self.panelView.widthAnchor constraintLessThanOrEqualToConstant:360.0],
         panelWidth,
-        [stack.leadingAnchor constraintEqualToAnchor:self.panelView.contentView.leadingAnchor constant:20.0],
-        [stack.trailingAnchor constraintEqualToAnchor:self.panelView.contentView.trailingAnchor constant:-20.0],
-        [stack.topAnchor constraintEqualToAnchor:self.panelView.contentView.topAnchor constant:20.0],
-        [stack.bottomAnchor constraintEqualToAnchor:self.panelView.contentView.bottomAnchor constant:-16.0]
+        [stack.leadingAnchor constraintEqualToAnchor:self.panelView.leadingAnchor constant:20.0],
+        [stack.trailingAnchor constraintEqualToAnchor:self.panelView.trailingAnchor constant:-20.0],
+        [stack.topAnchor constraintEqualToAnchor:self.panelView.topAnchor constant:20.0],
+        [stack.bottomAnchor constraintEqualToAnchor:self.panelView.bottomAnchor constant:-18.0]
     ]];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -154,142 +157,175 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
                                              selector:@selector(keyboardWillHide:)
                                                  name:UIKeyboardWillHideNotification
                                                object:nil];
+    return self;
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self.titleLabel);
-    if (self.visualState == AuthAlertVisualStateInput && !self.busy) {
-        [self.textField becomeFirstResponder];
-    }
+- (void)attachToWindow:(UIWindow *)window {
+    if (!window) return;
+    if (self.superview == window && self.windowConstraints.count > 0) return;
+
+    [NSLayoutConstraint deactivateConstraints:self.windowConstraints ?: @[]];
+    [self removeFromSuperview];
+    [window addSubview:self];
+    self.windowConstraints = @[
+        [self.leadingAnchor constraintEqualToAnchor:window.leadingAnchor],
+        [self.trailingAnchor constraintEqualToAnchor:window.trailingAnchor],
+        [self.topAnchor constraintEqualToAnchor:window.topAnchor],
+        [self.bottomAnchor constraintEqualToAnchor:window.bottomAnchor]
+    ];
+    [NSLayoutConstraint activateConstraints:self.windowConstraints];
+    [window bringSubviewToFront:self];
 }
 
-- (void)configureInputWithTitle:(NSString *)title
-                        message:(NSString *)message
-                    placeholder:(NSString *)placeholder
-                     primaryTitle:(NSString *)primaryTitle
-                   onInputSubmit:(void (^)(NSString *cardKey))onInputSubmit {
-    [self loadViewIfNeeded];
-    self.visualState = AuthAlertVisualStateInput;
-    self.busy = NO;
-    self.onInputSubmit = onInputSubmit;
-    self.onPrimaryAction = nil;
-    self.onSecondaryAction = nil;
-    self.primaryButtonTitle = primaryTitle.length > 0 ? primaryTitle : @"验证";
+- (NSString *)combinedMessage:(NSString *)message notice:(NSString *)notice {
+    NSString *content = [message ?: @"" stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *noticeText = [notice ?: @"" stringByTrimmingCharactersInSet:
+                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (noticeText.length == 0) return content;
+    if (content.length == 0) return [@"公告：" stringByAppendingString:noticeText];
+    return [NSString stringWithFormat:@"%@\n\n公告：%@", content, noticeText];
+}
 
+- (void)showLoadingWithTitle:(NSString *)title message:(NSString *)message {
+    self.inputMode = NO;
+    self.busy = YES;
+    self.primaryAction = nil;
+    self.onSubmit = nil;
     self.titleLabel.text = title.length > 0 ? title : @"授权验证";
     self.messageLabel.text = message;
     self.messageLabel.hidden = message.length == 0;
+    self.errorLabel.hidden = YES;
+    self.textField.hidden = YES;
+    self.textFieldHeightConstraint.active = NO;
+    self.primaryButton.hidden = YES;
+}
+
+- (void)showInputWithTitle:(NSString *)title
+                   message:(NSString *)message
+               placeholder:(NSString *)placeholder
+                    notice:(NSString *)notice {
+    self.inputMode = YES;
+    self.busy = NO;
+    self.primaryAction = nil;
+    self.titleLabel.text = title.length > 0 ? title : @"授权验证";
+    NSString *combined = [self combinedMessage:message notice:notice];
+    self.messageLabel.text = combined;
+    self.messageLabel.hidden = combined.length == 0;
+    self.errorLabel.hidden = YES;
     self.textField.hidden = NO;
+    self.textFieldHeightConstraint.active = YES;
     self.textField.enabled = YES;
     self.textField.text = nil;
     self.textField.placeholder = placeholder.length > 0 ? placeholder : @"请输入卡密";
+    self.primaryButton.hidden = NO;
     self.primaryButton.enabled = YES;
     self.primaryButton.alpha = 1.0;
-    [self.primaryButton setTitle:self.primaryButtonTitle forState:UIControlStateNormal];
+    [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
-    self.secondaryButton.hidden = YES;
-
-    if (self.isViewLoaded && self.view.window) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [self.textField becomeFirstResponder];
-        });
-    }
 }
 
-- (void)configureResultWithTitle:(NSString *)title
-                         message:(NSString *)message
-                    primaryTitle:(NSString *)primaryTitle
-                  primaryAction:(void (^)(void))primaryAction
-                   secondaryTitle:(NSString *)secondaryTitle
-                 secondaryAction:(void (^)(void))secondaryAction {
-    [self loadViewIfNeeded];
-    self.visualState = AuthAlertVisualStateResult;
+- (void)showInputError:(NSString *)message {
+    self.inputMode = YES;
     self.busy = NO;
-    self.onInputSubmit = nil;
-    self.onPrimaryAction = primaryAction;
-    self.onSecondaryAction = secondaryAction;
-    self.primaryButtonTitle = primaryTitle.length > 0 ? primaryTitle : @"确定";
-
-    [self.view endEditing:YES];
-    self.titleLabel.text = title;
-    self.messageLabel.text = message;
-    self.messageLabel.hidden = message.length == 0;
-    self.textField.hidden = YES;
+    self.errorLabel.text = message.length > 0 ? message : @"验证失败，请重试";
+    self.errorLabel.hidden = NO;
+    self.textField.enabled = YES;
+    self.primaryButton.hidden = NO;
     self.primaryButton.enabled = YES;
     self.primaryButton.alpha = 1.0;
-    [self.primaryButton setTitle:self.primaryButtonTitle forState:UIControlStateNormal];
-    self.secondaryButton.hidden = secondaryTitle.length == 0;
-    [self.secondaryButton setTitle:secondaryTitle forState:UIControlStateNormal];
+    [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
 }
 
 - (void)setBusy:(BOOL)busy {
-    _busy = busy;
+    self.busy = busy;
     self.textField.enabled = !busy;
     self.primaryButton.enabled = !busy;
-    self.primaryButton.alpha = self.primaryButton.enabled ? 1.0 : 0.55;
-    [self.primaryButton setTitle:busy ? @"验证中..." : self.primaryButtonTitle
+    self.primaryButton.alpha = busy ? 0.62 : 1.0;
+    [self.primaryButton setTitle:busy ? @"验证中..." : @"验证"
+                        forState:UIControlStateNormal];
+    self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
+}
+
+- (void)showMessageWithTitle:(NSString *)title
+                     message:(NSString *)message
+                 buttonTitle:(NSString *)buttonTitle
+                      action:(void (^)(void))action {
+    self.inputMode = NO;
+    self.busy = NO;
+    self.onSubmit = nil;
+    self.primaryAction = [action copy];
+    self.titleLabel.text = title.length > 0 ? title : @"授权验证";
+    self.messageLabel.text = message;
+    self.messageLabel.hidden = message.length == 0;
+    self.errorLabel.hidden = YES;
+    self.textField.hidden = YES;
+    self.textFieldHeightConstraint.active = NO;
+    self.primaryButton.hidden = NO;
+    self.primaryButton.enabled = YES;
+    self.primaryButton.alpha = 1.0;
+    [self.primaryButton setTitle:buttonTitle.length > 0 ? buttonTitle : @"重试"
                         forState:UIControlStateNormal];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
 }
 
 - (void)textFieldChanged:(UITextField *)textField {
-    if (self.busy) return;
-    self.primaryButton.enabled = YES;
-    self.primaryButton.alpha = 1.0;
+    if (self.errorLabel.hidden) return;
+    self.errorLabel.hidden = YES;
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    [self primaryButtonTapped:nil];
+    [self primaryButtonTapped:self.primaryButton];
     return YES;
 }
 
 - (void)primaryButtonTapped:(UIButton *)sender {
     if (self.busy) return;
-
-    if (self.visualState == AuthAlertVisualStateResult) {
-        if (self.onPrimaryAction) self.onPrimaryAction();
+    if (!self.inputMode) {
+        if (self.primaryAction) self.primaryAction();
         return;
     }
 
     NSString *cardKey = [self.textField.text stringByTrimmingCharactersInSet:
                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (cardKey.length == 0) {
+        self.errorLabel.text = @"请输入卡密";
+        self.errorLabel.hidden = NO;
         [self.textField becomeFirstResponder];
         return;
     }
-    if (!self.onInputSubmit) return;
+    if (!self.onSubmit) return;
 
-    self.busy = YES;
-    self.onInputSubmit(cardKey);
-}
-
-- (void)secondaryButtonTapped:(UIButton *)sender {
-    if (self.onSecondaryAction) self.onSecondaryAction();
+    self.errorLabel.hidden = YES;
+    [self setBusy:YES];
+    self.onSubmit(cardKey);
 }
 
 - (void)keyboardWillChangeFrame:(NSNotification *)notification {
-    CGRect keyboardFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    CGRect keyboardInView = [self.view convertRect:keyboardFrame fromView:nil];
-    CGFloat overlap = CGRectGetMaxY(self.panelView.frame) - CGRectGetMinY(keyboardInView);
-    self.panelCenterYConstraint.constant = overlap > 0 ? -MIN(overlap * 0.55, 150.0) : 0.0;
+    CGRect keyboardFrame =
+        [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect keyboardInView = [self convertRect:keyboardFrame fromView:nil];
+    [self layoutIfNeeded];
+    CGFloat overlap = CGRectGetMaxY(self.panelView.frame) - CGRectGetMinY(keyboardInView) + 10.0;
+    self.panelCenterYConstraint.constant = overlap > 0 ? -MIN(overlap, 150.0) : 0.0;
 
-    NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    NSTimeInterval duration =
+        [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     [UIView animateWithDuration:duration animations:^{
-        [self.view layoutIfNeeded];
+        [self layoutIfNeeded];
     }];
 }
 
 - (void)keyboardWillHide:(NSNotification *)notification {
     self.panelCenterYConstraint.constant = 0.0;
-    NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    NSTimeInterval duration =
+        [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     [UIView animateWithDuration:duration animations:^{
-        [self.view layoutIfNeeded];
+        [self layoutIfNeeded];
     }];
 }
 
@@ -297,7 +333,7 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
 
 @interface AuthAlert ()
 
-@property (nonatomic, strong) AuthAlertViewController *currentController;
+@property (nonatomic, strong) AuthOverlayView *overlayView;
 
 @end
 
@@ -312,281 +348,143 @@ typedef NS_ENUM(NSInteger, AuthAlertVisualState) {
     return instance;
 }
 
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _title = @"授权验证";
-        _content = @"";
-        _notice = @"";
-        _placeholder = @"请输入卡密";
-    }
-    return self;
-}
-
-- (void)performOnMainThread:(dispatch_block_t)block {
-    if ([NSThread isMainThread]) {
-        block();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), block);
-    }
-}
-
-- (UIWindow *)applicationWindowForPresentation {
-    UIWindow *fallback = nil;
+- (UIWindow *)targetWindow {
+    UIWindow *bestWindow = nil;
+    CGFloat bestLevel = -CGFLOAT_MAX;
 
     if (@available(iOS 13.0, *)) {
         for (UIScene *candidate in [UIApplication sharedApplication].connectedScenes) {
             if (![candidate isKindOfClass:[UIWindowScene class]]) continue;
             UIWindowScene *scene = (UIWindowScene *)candidate;
-            if (scene.activationState != UISceneActivationStateForegroundActive) continue;
-
+            if (scene.activationState != UISceneActivationStateForegroundActive &&
+                scene.activationState != UISceneActivationStateForegroundInactive) {
+                continue;
+            }
             for (UIWindow *window in scene.windows) {
-                if (window.hidden) continue;
-                if (window.isKeyWindow) return window;
-                if (!fallback && window.windowLevel == UIWindowLevelNormal) fallback = window;
+                if (window.hidden || window.alpha <= 0.01) continue;
+                if (window.windowLevel > UIWindowLevelAlert + 1.0) continue;
+                if ([NSStringFromClass(window.class) rangeOfString:@"Keyboard"
+                                                           options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    continue;
+                }
+                if (window.isKeyWindow || window.windowLevel > bestLevel) {
+                    bestWindow = window;
+                    bestLevel = window.windowLevel;
+                }
             }
         }
     }
 
-    NSObject<UIApplicationDelegate> *appDelegate =
+    if (bestWindow) return bestWindow;
+
+    NSObject<UIApplicationDelegate> *delegate =
         (NSObject<UIApplicationDelegate> *)[UIApplication sharedApplication].delegate;
     SEL windowSelector = NSSelectorFromString(@"window");
-    if (appDelegate && [appDelegate respondsToSelector:windowSelector]) {
-        id delegateWindow = [appDelegate valueForKey:@"window"];
-        if ([delegateWindow isKindOfClass:[UIWindow class]] &&
-            !((UIWindow *)delegateWindow).hidden) {
-            fallback = (UIWindow *)delegateWindow;
+    if (delegate && [delegate respondsToSelector:windowSelector]) {
+        id appWindow = [delegate valueForKey:@"window"];
+        if ([appWindow isKindOfClass:[UIWindow class]]) {
+            UIWindow *window = (UIWindow *)appWindow;
+            if (!window.hidden && window.alpha > 0.01) return window;
         }
     }
-    return fallback;
+    return nil;
 }
 
-- (UIViewController *)topViewControllerFrom:(UIViewController *)root {
-    UIViewController *controller = root;
-    while (controller) {
-        if ([controller isKindOfClass:[UINavigationController class]]) {
-            controller = ((UINavigationController *)controller).visibleViewController;
-            continue;
-        }
-        if ([controller isKindOfClass:[UITabBarController class]]) {
-            controller = ((UITabBarController *)controller).selectedViewController;
-            continue;
-        }
-        if ([controller isKindOfClass:[UISplitViewController class]]) {
-            controller = ((UISplitViewController *)controller).viewControllers.lastObject;
-            continue;
-        }
-        UIViewController *presented = controller.presentedViewController;
-        if (presented && presented != self.currentController && !presented.isBeingDismissed) {
-            controller = presented;
-            continue;
-        }
-        break;
+- (AuthOverlayView *)ensureOverlay {
+    if (!self.overlayView) {
+        self.overlayView = [[AuthOverlayView alloc] initWithFrame:CGRectZero];
+        __weak typeof(self) weakSelf = self;
+        self.overlayView.onSubmit = ^(NSString *cardKey) {
+            if (weakSelf.onVerify) weakSelf.onVerify(cardKey);
+        };
     }
-    return controller;
+    return self.overlayView;
 }
 
-- (AuthAlertViewController *)ensureController {
-    if (!self.currentController) {
-        self.currentController = [[AuthAlertViewController alloc] init];
-        self.currentController.modalPresentationStyle = UIModalPresentationOverFullScreen;
-        self.currentController.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-    }
-    return self.currentController;
-}
+- (void)attachOverlayIfPossible:(NSUInteger)retryCount {
+    AuthOverlayView *overlay = self.overlayView;
+    if (!overlay) return;
 
-- (void)presentController:(AuthAlertViewController *)controller retryCount:(NSUInteger)retryCount {
-    if (controller != self.currentController || controller.presentingViewController) return;
-
-    UIWindow *window = [self applicationWindowForPresentation];
-    UIViewController *presenter = window.rootViewController
-        ? [self topViewControllerFrom:window.rootViewController]
-        : nil;
-
-    UIViewController *blockingPresentation = presenter.presentedViewController;
-    BOOL presentationInProgress = blockingPresentation &&
-        (blockingPresentation == self.currentController || blockingPresentation.isBeingDismissed);
-    if (!presenter || presenter.isBeingDismissed || !presenter.view.window ||
-        presentationInProgress) {
-        if (retryCount < 60) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+    UIWindow *window = [self targetWindow];
+    if (window) {
+        [overlay attachToWindow:window];
+        if (overlay.inputMode && !overlay.busy) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                [self presentController:controller retryCount:retryCount + 1];
+                [overlay.textField becomeFirstResponder];
             });
-        } else {
-            NSLog(@"[AuthAlert] 未找到可展示授权遮罩的宿主控制器");
         }
         return;
     }
 
-    [presenter presentViewController:controller animated:YES completion:^{
-        if (controller != self.currentController) return;
-        NSLog(@"[AuthAlert] 授权遮罩已显示");
-    }];
-}
-
-- (void)presentControllerIfNeeded:(AuthAlertViewController *)controller {
-    if (!controller.presentingViewController) {
-        [self presentController:controller retryCount:0];
+    if (retryCount < 50) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf attachOverlayIfPossible:retryCount + 1];
+        });
     }
 }
 
-- (void)showInputAlert {
-    [self performOnMainThread:^{
-        NSMutableString *message = [NSMutableString string];
-        if (self.content.length > 0) [message appendString:self.content];
-        if (self.notice.length > 0) {
-            if (message.length > 0) [message appendString:@"\n\n"];
-            [message appendFormat:@"公告：%@", self.notice];
-        }
-
-        AuthAlertViewController *controller = [self ensureController];
-        __weak typeof(self) weakSelf = self;
-        [controller configureInputWithTitle:self.title
-                                    message:message
-                                placeholder:self.placeholder
-                                 primaryTitle:@"验证"
-                               onInputSubmit:^(NSString *cardKey) {
-            if (weakSelf.onVerify) weakSelf.onVerify(cardKey);
-        }];
-        [self presentControllerIfNeeded:controller];
-    }];
+- (void)showLoadingWithTitle:(NSString *)title message:(NSString *)message {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AuthOverlayView *overlay = [self ensureOverlay];
+        [overlay showLoadingWithTitle:title message:message];
+        [self attachOverlayIfPossible:0];
+    });
 }
 
-- (void)showSuccessWithExpireDate:(NSString *)expireDate
-                     activateDate:(NSString *)activateDate
-                        totalDays:(NSInteger)totalDays
-                       remainDays:(NSInteger)remainDays {
-    [self showSuccessWithExpireDate:expireDate
-                      activateDate:activateDate
-                         totalDays:totalDays
-                        remainDays:remainDays
-                   allowSwitchCard:NO];
+- (void)showInputWithTitle:(NSString *)title
+                   message:(NSString *)message
+               placeholder:(NSString *)placeholder
+                    notice:(NSString *)notice {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AuthOverlayView *overlay = [self ensureOverlay];
+        [overlay showInputWithTitle:title
+                            message:message
+                        placeholder:placeholder
+                             notice:notice];
+        [self attachOverlayIfPossible:0];
+    });
 }
 
-- (void)showSuccessWithExpireDate:(NSString *)expireDate
-                     activateDate:(NSString *)activateDate
-                        totalDays:(NSInteger)totalDays
-                       remainDays:(NSInteger)remainDays
-                  allowSwitchCard:(BOOL)allowSwitchCard {
-    [self performOnMainThread:^{
-        NSMutableString *message = [NSMutableString string];
-        [message appendString:@"授权验证成功\n\n"];
-        [message appendFormat:@"激活时间：%@\n", activateDate.length > 0 ? activateDate : @"--"];
-        [message appendFormat:@"到期时间：%@\n", expireDate.length > 0 ? expireDate : @"永久"];
-        [message appendFormat:@"授权天数：%ld 天\n", (long)totalDays];
-        [message appendFormat:@"剩余天数：%ld 天", (long)remainDays];
-
-        AuthAlertViewController *controller = [self ensureController];
-        __weak typeof(self) weakSelf = self;
-        [controller configureResultWithTitle:@"授权成功"
-                                     message:message
-                                primaryTitle:@"进入应用"
-                              primaryAction:^{
-            [weakSelf dismiss];
-        }
-                              secondaryTitle:allowSwitchCard ? @"更换卡密" : nil
-                             secondaryAction:allowSwitchCard ? ^{
-            [weakSelf showInputAlert];
-        } : nil];
-        [self presentControllerIfNeeded:controller];
-    }];
+- (void)showInputError:(NSString *)message {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AuthOverlayView *overlay = [self ensureOverlay];
+        [overlay showInputError:message];
+        [self attachOverlayIfPossible:0];
+    });
 }
 
-- (void)showError:(NSString *)message {
-    [self performOnMainThread:^{
-        NSString *detail = [message stringByTrimmingCharactersInSet:
-                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (detail.length == 0) detail = @"未知错误";
-        [self showResultWithTitle:@"验证失败"
-                          message:detail
-                     primaryTitle:@"重试"];
-    }];
+- (void)setBusy:(BOOL)busy {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.overlayView setBusy:busy];
+    });
 }
 
-- (void)showCardError:(NSString *)message {
-    [self performOnMainThread:^{
-        NSString *detail = [message stringByTrimmingCharactersInSet:
-                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (detail.length == 0 || [detail isEqualToString:@"未知错误"]) {
-            detail = @"卡密不存在或输入有误";
-        }
-        [self showResultWithTitle:@"卡密错误"
-                          message:detail
-                     primaryTitle:@"重试"];
-    }];
-}
-
-- (void)showFrozenWithReason:(NSString *)reason {
-    [self performOnMainThread:^{
-        NSString *message = [NSString stringWithFormat:@"冻结原因：%@\n\n请使用新的卡密重新验证",
-                             reason.length > 0 ? reason : @"无"];
-        [self showResultWithTitle:@"授权已冻结"
-                          message:message
-                     primaryTitle:@"重新验证"];
-    }];
-}
-
-- (void)showBannedWithReason:(NSString *)reason {
-    [self performOnMainThread:^{
-        NSString *message = [NSString stringWithFormat:@"封禁原因：%@\n\n请使用新的卡密重新验证",
-                             reason.length > 0 ? reason : @"无"];
-        [self showResultWithTitle:@"授权已封禁"
-                          message:message
-                     primaryTitle:@"重新验证"];
-    }];
-}
-
-- (void)showExpired {
-    [self performOnMainThread:^{
-        [self showResultWithTitle:@"授权已过期"
-                          message:@"当前授权已过期，请使用新的卡密重新验证"
-                     primaryTitle:@"重新验证"];
-    }];
-}
-
-- (void)showConfigError:(NSString *)message {
-    [self performOnMainThread:^{
-        NSString *detail = [message stringByTrimmingCharactersInSet:
-                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        [self showResultWithTitle:@"配置错误"
-                          message:detail
-                     primaryTitle:@"重新检测"];
-    }];
-}
-
-- (void)showResultWithTitle:(NSString *)title
-                    message:(NSString *)message
-               primaryTitle:(NSString *)primaryTitle {
-    AuthAlertViewController *controller = [self ensureController];
-    __weak typeof(self) weakSelf = self;
-    [controller configureResultWithTitle:title
-                                 message:message
-                            primaryTitle:primaryTitle
-                          primaryAction:^{
-        if ([title isEqualToString:@"配置错误"] && weakSelf.onRetry) {
-            weakSelf.onRetry();
-        } else {
-            [weakSelf showInputAlert];
-        }
-    }
-                          secondaryTitle:nil
-                         secondaryAction:nil];
-    [self presentControllerIfNeeded:controller];
+- (void)showBlockingMessageWithTitle:(NSString *)title
+                             message:(NSString *)message
+                         buttonTitle:(NSString *)buttonTitle
+                              action:(void (^)(void))action {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AuthOverlayView *overlay = [self ensureOverlay];
+        [overlay showMessageWithTitle:title
+                              message:message
+                          buttonTitle:buttonTitle
+                               action:action];
+        [self attachOverlayIfPossible:0];
+    });
 }
 
 - (void)dismiss {
-    [self performOnMainThread:^{
-        AuthAlertViewController *controller = self.currentController;
-        if (!controller) return;
-        self.currentController = nil;
-
-        if (controller.presentingViewController && !controller.isBeingDismissed) {
-            [controller dismissViewControllerAnimated:YES completion:^{
-                NSLog(@"[AuthAlert] 授权遮罩已关闭");
-            }];
-        }
-    }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AuthOverlayView *overlay = self.overlayView;
+        self.overlayView = nil;
+        self.onVerify = nil;
+        [overlay endEditing:YES];
+        [NSLayoutConstraint deactivateConstraints:overlay.windowConstraints ?: @[]];
+        [overlay removeFromSuperview];
+    });
 }
 
 @end
