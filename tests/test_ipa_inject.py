@@ -108,6 +108,21 @@ class IpaInjectTests(unittest.TestCase):
                 2,
             )
 
+    def test_verify_auth_config_handles_adjacent_base64_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "AuthDylib.dylib"
+            expected_url = "https://ios.m3a.cn"
+            expected_key = "e62852785baeb8bae42080847ee40cfa"
+            output.write_bytes(
+                b"D"
+                + ipa_inject.encrypt_config(expected_url).encode("ascii")
+                + b"\0"
+                + ipa_inject.encrypt_config(expected_key).encode("ascii")
+                + b"\0"
+            )
+
+            ipa_inject.verify_auth_config(output, expected_url, expected_key)
+
     def test_bundle_metadata_and_icon(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

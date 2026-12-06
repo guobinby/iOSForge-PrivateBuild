@@ -187,9 +187,13 @@ def verify_auth_config(path: Path, server_url: str, app_key: str) -> None:
     expected_url = normalize_server_url(server_url)
     expected_key = app_key.strip()
     values: set[str] = set()
-    for match in re.finditer(rb"[A-Za-z0-9+/=_-]{128}", path.read_bytes()):
+    # Look ahead so adjacent Base64-like bytes cannot shift a 128-byte slot.
+    for match in re.finditer(
+        rb"(?=([A-Za-z0-9+/=_-]{128}))",
+        path.read_bytes(),
+    ):
         try:
-            values.add(decrypt_config(match.group().decode("ascii")))
+            values.add(decrypt_config(match.group(1).decode("ascii")))
         except (InjectionError, UnicodeDecodeError):
             continue
     if expected_url not in values or expected_key not in values:
