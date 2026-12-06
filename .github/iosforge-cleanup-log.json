@@ -2,5 +2,15 @@
   "version": 1,
   "date": "2026-12-06",
   "timezone": "Asia/Shanghai",
-  "entries": []
+  "entries": [],
+  "checks": [
+    {
+      "timestamp": "2026-12-06T12:58:54+08:00",
+      "cleanup_run_id": 47610789489,
+      "result": "disabled",
+      "run_number": 1,
+      "managed_builds": 0,
+      "detail": ""
+    }
+  ]
 }
