@@ -18,6 +18,30 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("self.onInputSubmit(cardKey)", handler)
         self.assertNotIn("dismissViewControllerAnimated", handler)
 
+    def test_primary_button_is_always_visible_and_clickable_in_input_state(self) -> None:
+        source = (ROOT / "templates/ios/AuthDylib/AuthAlert.m").read_text(encoding="utf-8")
+        implementation_start = source.index("@implementation AuthAlertViewController")
+        input_config = source[
+            source.index("- (void)configureInputWithTitle:", implementation_start):
+            source.index("- (void)configureResultWithTitle:", implementation_start)
+        ]
+        text_changed = source[
+            source.index("- (void)textFieldChanged:"):
+            source.index("- (BOOL)textFieldShouldReturn:")
+        ]
+        handler = source[
+            source.index("- (void)primaryButtonTapped:"):
+            source.index("- (void)secondaryButtonTapped:")
+        ]
+
+        self.assertIn("UIButtonTypeCustom", source)
+        self.assertIn("UIControlStateDisabled", source)
+        self.assertIn("[self loadViewIfNeeded];", input_config)
+        self.assertIn("self.primaryButton.enabled = YES", input_config)
+        self.assertNotIn("self.primaryButton.enabled = textField.text.length > 0", text_changed)
+        self.assertIn("cardKey.length == 0", handler)
+        self.assertIn("becomeFirstResponder", handler)
+
     def test_jailbreak_alert_stays_visible_while_server_responds(self) -> None:
         source = (ROOT / "templates/ios/AuthDylib/AuthAlert.m").read_text(encoding="utf-8")
 
