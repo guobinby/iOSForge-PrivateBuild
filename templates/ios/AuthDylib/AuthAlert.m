@@ -242,7 +242,7 @@
 }
 
 - (void)setBusy:(BOOL)busy {
-    self.busy = busy;
+    _busy = busy;
     self.textField.enabled = !busy;
     self.primaryButton.enabled = !busy;
     self.primaryButton.alpha = busy ? 0.62 : 1.0;
