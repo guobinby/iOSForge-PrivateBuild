@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "run_id": 47688739643,
+  "repository": "guobinby/iOSForge-PrivateBuild",
+  "branch": "fix/auth-overlay-verifier",
+  "request_id": "",
+  "build_type": "dylib",
+  "notify_via_github": false,
+  "created_at": "2026-12-06T19:00:57Z",
+  "source": null,
+  "outputs": []
+}
