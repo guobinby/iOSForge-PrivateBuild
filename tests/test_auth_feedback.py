@@ -46,6 +46,7 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("becomeFirstResponder", handler)
         self.assertIn("self.onSubmit(cardKey)", handler)
         self.assertIn("授权尚未初始化，请重新打开应用", handler)
+        self.assertNotIn("self.onSubmit = nil", source)
 
     def test_alert_is_attached_to_host_window_and_can_be_dismissed(self) -> None:
         source = self.read_auth("AuthAlert.m")

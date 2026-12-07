@@ -207,7 +207,6 @@
     self.inputMode = NO;
     self.busy = YES;
     self.primaryAction = nil;
-    self.onSubmit = nil;
     self.titleLabel.text = title.length > 0 ? title : @"授权验证";
     self.messageLabel.text = message;
     self.messageLabel.hidden = message.length == 0;
@@ -271,7 +270,6 @@
                       action:(void (^)(void))action {
     self.inputMode = NO;
     self.busy = NO;
-    self.onSubmit = nil;
     self.primaryAction = [action copy];
     self.titleLabel.text = title.length > 0 ? title : @"授权验证";
     self.messageLabel.text = message;
