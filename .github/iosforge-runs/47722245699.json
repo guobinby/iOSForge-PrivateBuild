@@ -8,5 +8,16 @@
   "notify_via_github": false,
   "created_at": "2026-12-07T00:25:08Z",
   "source": null,
-  "outputs": []
+  "outputs": [
+    {
+      "path": "sources/Download/AuthDylib.dylib",
+      "sha": "04e75ea186d888d482eb889c7a1e88344640d5ff"
+    },
+    {
+      "path": "sources/Download/com.iosforge.authdylib_1.0.1_iphoneos-arm64.deb",
+      "sha": "0f7f9716a98de706ed30fb6c437939add30987e0"
+    }
+  ],
+  "status": "success",
+  "completed_at": "2026-12-07T00:25:55Z"
 }
