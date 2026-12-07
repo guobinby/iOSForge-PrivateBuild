@@ -30,6 +30,7 @@
                             message:(NSString *)message
                            retry:(dispatch_block_t)retry;
 - (void)completeAuthorization;
+- (void)showFirstVerificationSuccess:(NSString *)expireDate;
 - (void)verify:(NSString *)cardKey;
 - (void)cancelVerifyTimeout;
 - (void)startHeartbeat;
@@ -218,6 +219,20 @@
     [self startHeartbeat];
 }
 
+- (void)showFirstVerificationSuccess:(NSString *)expireDate {
+    NSUInteger generation = self.verifyGeneration;
+    [self cancelVerifyTimeout];
+    [[AuthAlert shared] showSuccessWithExpireDate:expireDate];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.verifyGeneration) return;
+        [strongSelf completeAuthorization];
+    });
+}
+
 - (void)verify:(NSString *)cardKey {
     if (![NSThread isMainThread]) {
         __weak typeof(self) weakSelf = self;
@@ -268,7 +283,7 @@
             return;
         }
         if (response.success) {
-            [strongSelf completeAuthorization];
+            [strongSelf showFirstVerificationSuccess:response.expireDate];
             return;
         }
 

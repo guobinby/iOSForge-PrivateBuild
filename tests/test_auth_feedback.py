@@ -21,7 +21,6 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertNotIn("UIViewController", source)
         self.assertNotIn("UIAlertController", source)
         self.assertNotIn("UIAlertAction", source)
-        self.assertNotIn("showSuccess", source)
         self.assertNotIn("进入应用", source)
 
     def test_input_button_is_visible_and_empty_card_is_rejected_inline(self) -> None:
@@ -76,6 +75,28 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("windowRetryScheduled", attach)
         self.assertIn("UIWindowDidBecomeKeyNotification", source)
 
+    def test_first_verification_shows_expire_date_once(self) -> None:
+        alert_header = self.read_auth("AuthAlert.h")
+        alert = self.read_auth("AuthAlert.m")
+        manager = self.read_auth("AuthManager.m")
+        implementation = manager.index("@implementation AuthManager")
+        verify = manager[
+            manager.index("- (void)verify:", implementation):
+            manager.index("- (void)cancelVerifyTimeout", implementation)
+        ]
+        success_method = manager[
+            manager.index("- (void)showFirstVerificationSuccess:", implementation):
+            manager.index("- (void)verify:", implementation)
+        ]
+
+        self.assertIn("showSuccessWithExpireDate:", alert_header)
+        self.assertIn("到期时间：", alert)
+        self.assertIn("[strongSelf showFirstVerificationSuccess:response.expireDate]", verify)
+        self.assertIn("[AuthAlert shared] showSuccessWithExpireDate:expireDate", success_method)
+        self.assertIn("2.0 * NSEC_PER_SEC", success_method)
+        self.assertIn("[strongSelf completeAuthorization]", success_method)
+        self.assertNotIn("[strongSelf completeAuthorization]", verify)
+
     def test_existing_api_contract_remains_unchanged(self) -> None:
         api_header = self.read_auth("AuthAPI.h")
         api_source = self.read_auth("AuthAPI.m")
@@ -94,7 +115,7 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         implementation = manager.index("@implementation AuthManager")
         complete = manager[
             manager.index("- (void)completeAuthorization", implementation):
-            manager.index("- (void)verify:", implementation)
+            manager.index("- (void)showFirstVerificationSuccess:", implementation)
         ]
 
         self.assertIn("[[AuthAlert shared] dismiss]", complete)
@@ -125,7 +146,7 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
 
         self.assertIn("showInputError", verify)
         self.assertIn("if (response.success)", verify)
-        self.assertIn("[strongSelf completeAuthorization]", verify)
+        self.assertIn("[strongSelf showFirstVerificationSuccess:response.expireDate]", verify)
         error_branch = verify[
             verify.index("if (error.length > 0)"):
             verify.index("if (!response)")

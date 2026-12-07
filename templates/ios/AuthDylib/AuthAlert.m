@@ -15,6 +15,7 @@
                    message:(NSString *)message
                placeholder:(NSString *)placeholder
                     notice:(NSString *)notice;
+- (void)showSuccessWithExpireDate:(NSString *)expireDate;
 - (void)showInputError:(NSString *)message;
 - (void)setBusy:(BOOL)busy;
 - (void)showMessageWithTitle:(NSString *)title
@@ -239,6 +240,23 @@
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
+}
+
+- (void)showSuccessWithExpireDate:(NSString *)expireDate {
+    self.inputMode = NO;
+    self.busy = NO;
+    self.primaryAction = nil;
+    self.titleLabel.text = @"授权成功";
+    NSString *displayDate = [expireDate ?: @"" stringByTrimmingCharactersInSet:
+                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    self.messageLabel.text = [NSString stringWithFormat:@"到期时间：%@",
+                              displayDate.length > 0 ? displayDate : @"永久"];
+    self.messageLabel.hidden = NO;
+    self.errorLabel.hidden = YES;
+    self.textField.hidden = YES;
+    self.textFieldHeightConstraint.active = NO;
+    self.primaryButton.hidden = YES;
+    [self endEditing:YES];
 }
 
 - (void)showInputError:(NSString *)message {
@@ -491,6 +509,14 @@
                             message:message
                         placeholder:placeholder
                              notice:notice];
+        [self attachOverlayIfPossible:0];
+    });
+}
+
+- (void)showSuccessWithExpireDate:(NSString *)expireDate {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AuthOverlayView *overlay = [self ensureOverlay];
+        [overlay showSuccessWithExpireDate:expireDate];
         [self attachOverlayIfPossible:0];
     });
 }

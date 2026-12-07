@@ -16,6 +16,7 @@
                    message:(NSString *)message
                placeholder:(NSString *)placeholder
                     notice:(NSString *)notice;
+- (void)showSuccessWithExpireDate:(NSString *)expireDate;
 - (void)showInputError:(NSString *)message;
 - (void)setBusy:(BOOL)busy;
 - (void)showBlockingMessageWithTitle:(NSString *)title
