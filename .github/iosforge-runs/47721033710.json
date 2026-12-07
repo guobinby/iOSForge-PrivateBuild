@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "run_id": 47721033710,
+  "repository": "guobinby/iOSForge-PrivateBuild",
+  "branch": "main",
+  "request_id": "BUILD-20261207081410-5b6e14",
+  "build_type": "dylib",
+  "notify_via_github": false,
+  "created_at": "2026-12-07T00:14:19Z",
+  "source": null,
+  "outputs": []
+}
