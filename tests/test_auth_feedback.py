@@ -136,6 +136,28 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertNotIn("showSuccess", check_status)
         self.assertNotIn("进入应用", check_status)
 
+    def test_verified_launch_checks_silently_without_loading_overlay(self) -> None:
+        manager = self.read_auth("AuthManager.m")
+        implementation = manager.index("@implementation AuthManager")
+        start = manager[
+            manager.index("- (void)startAuthOnMainThread", implementation):
+            manager.index("- (void)fetchConfigForGeneration:", implementation)
+        ]
+        check_status = manager[
+            manager.index("- (void)checkStatusForGeneration:", implementation):
+            manager.index("- (void)showStatusForResponse:", implementation)
+        ]
+        complete = manager[
+            manager.index("- (void)completeAuthorization", implementation):
+            manager.index("- (void)showFirstVerificationSuccess:", implementation)
+        ]
+
+        self.assertIn("AuthCompletedDefaultsKey", manager)
+        self.assertIn("self.silentAuth = [self hasPersistedAuthorization]", start)
+        self.assertIn("if (self.silentAuth)", start)
+        self.assertIn("if (!self.silentAuth)", check_status)
+        self.assertIn("[self persistAuthorization]", complete)
+
     def test_failed_card_keeps_overlay_open_and_shows_message(self) -> None:
         manager = self.read_auth("AuthManager.m")
         implementation = manager.index("@implementation AuthManager")

@@ -10,6 +10,8 @@
 #import "AuthRuntimeConfig.h"
 #import "DeviceInfo.h"
 
+static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
+
 @interface AuthManager ()
 
 @property (nonatomic, copy) NSString *deviceID;
@@ -20,10 +22,14 @@
 @property (nonatomic, assign) NSUInteger authGeneration;
 @property (nonatomic, assign) NSUInteger verifyGeneration;
 @property (nonatomic, strong) dispatch_block_t verifyTimeoutWorkItem;
+@property (nonatomic, assign) BOOL silentAuth;
 
 - (void)startAuthOnMainThread;
 - (void)fetchConfigForGeneration:(NSUInteger)generation;
 - (void)checkStatusForGeneration:(NSUInteger)generation;
+- (BOOL)hasPersistedAuthorization;
+- (void)persistAuthorization;
+- (void)clearPersistedAuthorization;
 - (void)showInput;
 - (void)showStatusForResponse:(AuthStatusResponse *)response;
 - (void)showBlockingErrorWithTitle:(NSString *)title
@@ -77,9 +83,14 @@
 
     self.deviceID = [DeviceInfo getUDID];
     self.heartbeatInFlight = NO;
+    self.silentAuth = [self hasPersistedAuthorization];
     [[AuthAlert shared] dismiss];
-    [[AuthAlert shared] showLoadingWithTitle:@"授权验证"
-                                     message:@"正在检查授权..."];
+    if (self.silentAuth) {
+        NSLog(@"[AuthManager] 静默检查授权状态");
+    } else {
+        [[AuthAlert shared] showLoadingWithTitle:@"授权验证"
+                                         message:@"正在检查授权..."];
+    }
     [self fetchConfigForGeneration:self.authGeneration];
 }
 
@@ -119,8 +130,10 @@
 - (void)checkStatusForGeneration:(NSUInteger)generation {
     if (generation != self.authGeneration) return;
 
-    [[AuthAlert shared] showLoadingWithTitle:@"授权验证"
-                                     message:@"正在检查授权..."];
+    if (!self.silentAuth) {
+        [[AuthAlert shared] showLoadingWithTitle:@"授权验证"
+                                         message:@"正在检查授权..."];
+    }
     __weak typeof(self) weakSelf = self;
     [[AuthAPI shared] checkAuthStatus:[AuthRuntimeConfig serverURL]
                                appKey:[AuthRuntimeConfig appKey]
@@ -161,6 +174,7 @@
 }
 
 - (void)showStatusForResponse:(AuthStatusResponse *)response {
+    [self clearPersistedAuthorization];
     NSString *title = @"授权验证";
     NSString *message = @"当前设备尚未授权";
 
@@ -187,6 +201,7 @@
 }
 
 - (void)showInput {
+    [self clearPersistedAuthorization];
     AuthConfigResponse *config = self.config;
     __weak typeof(self) weakSelf = self;
     [AuthAlert shared].onVerify = ^(NSString *cardKey) {
@@ -213,6 +228,7 @@
 }
 
 - (void)completeAuthorization {
+    [self persistAuthorization];
     self.verifyGeneration += 1;
     [self cancelVerifyTimeout];
     [[AuthAlert shared] dismiss];
@@ -220,6 +236,7 @@
 }
 
 - (void)showFirstVerificationSuccess:(NSString *)expireDate {
+    [self persistAuthorization];
     NSUInteger generation = self.verifyGeneration;
     [self cancelVerifyTimeout];
     [[AuthAlert shared] showSuccessWithExpireDate:expireDate];
@@ -231,6 +248,22 @@
         if (!strongSelf || generation != strongSelf.verifyGeneration) return;
         [strongSelf completeAuthorization];
     });
+}
+
+- (BOOL)hasPersistedAuthorization {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:AuthCompletedDefaultsKey];
+}
+
+- (void)persistAuthorization {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setBool:YES forKey:AuthCompletedDefaultsKey];
+    [defaults synchronize];
+}
+
+- (void)clearPersistedAuthorization {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults removeObjectForKey:AuthCompletedDefaultsKey];
+    [defaults synchronize];
 }
 
 - (void)verify:(NSString *)cardKey {
