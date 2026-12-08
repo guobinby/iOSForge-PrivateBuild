@@ -205,12 +205,30 @@ class IpaInjectTests(unittest.TestCase):
             ipa_inject.validate_dylib_name("libAuthDylib.dylib"),
             "libAuthDylib.dylib",
         )
+        self.assertEqual(
+            ipa_inject.validate_dylib_name("Soul最新.dylib"),
+            "Soul最新.dylib",
+        )
+        self.assertEqual(
+            ipa_inject.validate_dylib_name("授权插件.dylib"),
+            "授权插件.dylib",
+        )
         with self.assertRaises(ipa_inject.InjectionError):
             ipa_inject.validate_dylib_name("../AuthDylib.dylib")
         with self.assertRaises(ipa_inject.InjectionError):
             ipa_inject.validate_dylib_name(".hidden.dylib")
         with self.assertRaises(ipa_inject.InjectionError):
             ipa_inject.validate_dylib_name("AuthDylib")
+        for value in (
+            "Soul 最新.dylib",
+            "Soul\n最新.dylib",
+            "Soul\\最新.dylib",
+            "Soul/最新.dylib",
+            "😀.dylib",
+            "a" * 65 + ".dylib",
+        ):
+            with self.assertRaises(ipa_inject.InjectionError):
+                ipa_inject.validate_dylib_name(value)
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

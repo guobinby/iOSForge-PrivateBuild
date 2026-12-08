@@ -26,7 +26,8 @@ from urllib.parse import urlsplit, urlunsplit
 MAX_ENTRIES = 100_000
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ENTRY_BYTES = 500 * 1024 * 1024
-DYLIB_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.dylib$")
+DYLIB_SUFFIX = ".dylib"
+DYLIB_STEM_MAX_LENGTH = 64
 FRAMEWORK_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}\.framework$")
 BUNDLE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{1,254}$")
 VERSION_PATTERN = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
@@ -77,7 +78,16 @@ class InjectionError(RuntimeError):
 
 def validate_dylib_name(value: str) -> str:
     value = value.strip()
-    if not DYLIB_NAME_PATTERN.fullmatch(value):
+    if not value.endswith(DYLIB_SUFFIX):
+        raise InjectionError("Injected dylib name is invalid")
+    stem = value[: -len(DYLIB_SUFFIX)]
+    if (
+        not stem
+        or len(stem) > DYLIB_STEM_MAX_LENGTH
+        or not stem[0].isalnum()
+        or any(not char.isalnum() and char not in "._-" for char in stem)
+        or len(value.encode("utf-8")) > 255
+    ):
         raise InjectionError("Injected dylib name is invalid")
     return value
 

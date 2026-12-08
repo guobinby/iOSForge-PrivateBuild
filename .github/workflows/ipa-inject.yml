@@ -181,7 +181,11 @@ jobs:
           import json
           import os
           import re
+          import sys
           from pathlib import Path
+
+          sys.path.insert(0, str(Path(".github/scripts").resolve()))
+          from ipa_inject import InjectionError, validate_dylib_name
 
           raw = os.environ.get("PLUGIN_MANIFEST", "").strip()
           legacy_asset = os.environ.get("PLUGIN_ASSET", "").strip()
@@ -214,7 +218,9 @@ jobs:
               if not re.fullmatch(r"plugin(?:-\d{2})?\.(?:dylib|deb)", asset):
                   raise SystemExit(f"Invalid plugin asset: {asset}")
               if asset.endswith(".dylib"):
-                  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.dylib", name):
+                  try:
+                      name = validate_dylib_name(name)
+                  except InjectionError:
                       raise SystemExit(f"Invalid plugin dylib name: {name}")
                   if name.lower() in seen_dylib_names:
                       raise SystemExit(f"Duplicate plugin dylib name: {name}")
