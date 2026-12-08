@@ -26,7 +26,7 @@ from urllib.parse import urlsplit, urlunsplit
 MAX_ENTRIES = 100_000
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ENTRY_BYTES = 500 * 1024 * 1024
-DYLIB_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9]{2,63}\.dylib$")
+DYLIB_NAME_PATTERN = re.compile(r"^AuthDylib\.dylib$")
 BUNDLE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{1,254}$")
 VERSION_PATTERN = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
 CONFIG_SIZE = 96
@@ -62,6 +62,10 @@ MACHO_MAGICS = {
     b"\xca\xfe\xba\xbf",
     b"\xbf\xba\xfe\xca",
 }
+
+LC_CODE_SIGNATURE = 0x1D
+FAT_MAGIC = 0xCAFEBABE
+FAT_MAGIC_64 = 0xCAFEBABF
 
 
 class InjectionError(RuntimeError):
@@ -187,13 +191,9 @@ def verify_auth_config(path: Path, server_url: str, app_key: str) -> None:
     expected_url = normalize_server_url(server_url)
     expected_key = app_key.strip()
     values: set[str] = set()
-    # Look ahead so adjacent Base64-like bytes cannot shift a 128-byte slot.
-    for match in re.finditer(
-        rb"(?=([A-Za-z0-9+/=_-]{128}))",
-        path.read_bytes(),
-    ):
+    for match in re.finditer(rb"[A-Za-z0-9+/=_-]{128}", path.read_bytes()):
         try:
-            values.add(decrypt_config(match.group(1).decode("ascii")))
+            values.add(decrypt_config(match.group().decode("ascii")))
         except (InjectionError, UnicodeDecodeError):
             continue
     if expected_url not in values or expected_key not in values:
@@ -752,35 +752,105 @@ def macho_files(app: Path) -> list[Path]:
     )
 
 
-def strip_macho_signatures(
-    app: Path,
-    codesign: Path = Path("/usr/bin/codesign"),
-) -> list[str]:
+def _macho_slices(data: bytes) -> list[tuple[int, int]]:
+    if len(data) < 4:
+        raise InjectionError("Mach-O file is too small")
+    magic = struct.unpack_from(">I", data, 0)[0]
+    if magic not in {FAT_MAGIC, FAT_MAGIC_64}:
+        return [(0, len(data))]
+
+    is_64 = magic == FAT_MAGIC_64
+    entry_size = 32 if is_64 else 20
+    if len(data) < 8:
+        raise InjectionError("Mach-O FAT header is truncated")
+    count = struct.unpack_from(">I", data, 4)[0]
+    if count <= 0 or count > 64 or len(data) < 8 + count * entry_size:
+        raise InjectionError("Mach-O FAT header is invalid")
+
+    slices: list[tuple[int, int]] = []
+    for index in range(count):
+        offset = 8 + index * entry_size
+        if is_64:
+            _, _, slice_offset, slice_size, _, _ = struct.unpack_from(
+                ">IIQQII", data, offset
+            )
+        else:
+            _, _, slice_offset, slice_size, _ = struct.unpack_from(
+                ">IIIII", data, offset
+            )
+        if (
+            slice_size <= 0
+            or slice_offset <= 0
+            or slice_offset + slice_size > len(data)
+        ):
+            raise InjectionError("Mach-O FAT slice is outside the file")
+        slices.append((slice_offset, slice_size))
+    return slices
+
+
+def _strip_thin_code_signature(data: bytearray, base: int, size: int) -> bool:
+    if size < 28 or base + size > len(data):
+        raise InjectionError("Mach-O slice is truncated")
+    raw_magic = bytes(data[base:base + 4])
+    if raw_magic in {b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"}:
+        endian = "<"
+        is_64 = raw_magic == b"\xcf\xfa\xed\xfe"
+    elif raw_magic in {b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf"}:
+        endian = ">"
+        is_64 = raw_magic == b"\xfe\xed\xfa\xcf"
+    else:
+        raise InjectionError("Mach-O slice has an invalid magic")
+
+    header_size = 32 if is_64 else 28
+    if size < header_size:
+        raise InjectionError("Mach-O slice header is truncated")
+    ncmds = struct.unpack_from(endian + "I", data, base + 16)[0]
+    sizeofcmds = struct.unpack_from(endian + "I", data, base + 20)[0]
+    if ncmds > 100_000 or sizeofcmds > size - header_size:
+        raise InjectionError("Mach-O load commands are invalid")
+
+    cursor = base + header_size
+    commands_end = cursor + sizeofcmds
+    kept = bytearray()
+    kept_count = 0
+    removed = False
+    for _ in range(ncmds):
+        if cursor + 8 > commands_end:
+            raise InjectionError("Mach-O load command is truncated")
+        command, command_size = struct.unpack_from(endian + "II", data, cursor)
+        if (
+            command_size < 8
+            or command_size % 4
+            or cursor + command_size > commands_end
+        ):
+            raise InjectionError("Mach-O load command size is invalid")
+        if command == LC_CODE_SIGNATURE:
+            removed = True
+        else:
+            kept.extend(data[cursor:cursor + command_size])
+            kept_count += 1
+        cursor += command_size
+
+    if removed:
+        data[base + header_size:commands_end] = kept.ljust(sizeofcmds, b"\0")
+        struct.pack_into(endian + "I", data, base + 16, kept_count)
+        struct.pack_into(endian + "I", data, base + 20, len(kept))
+    return removed
+
+
+def strip_macho_signatures(app: Path) -> list[str]:
     files = macho_files(app)
     if not files:
         raise InjectionError("No Mach-O files found in app bundle")
-    if not codesign.is_file():
-        raise InjectionError(f"codesign executable does not exist: {codesign}")
 
     stripped: list[str] = []
     for path in files:
-        result = subprocess.run(
-            [str(codesign), "--remove-signature", str(path)],
-            check=False,
-            text=True,
-            capture_output=True,
-        )
-        message = f"{result.stdout}\n{result.stderr}".lower()
-        if result.returncode != 0 and not (
-            "not signed" in message
-            or "code object is not signed" in message
-            or "no code signature" in message
-        ):
-            detail = " ".join(message.split())
-            raise InjectionError(
-                f"Unable to remove embedded signature from "
-                f"{path.relative_to(app.resolve()).as_posix()}: {detail}"
-            )
+        data = bytearray(path.read_bytes())
+        changed = False
+        for base, size in _macho_slices(data):
+            changed = _strip_thin_code_signature(data, base, size) or changed
+        if changed:
+            path.write_bytes(data)
         stripped.append(path.relative_to(app.resolve()).as_posix())
     return stripped
 
@@ -1040,10 +1110,7 @@ def main() -> int:
                 json.dumps(
                     {
                         "app": args.app.resolve().name,
-                        "stripped": strip_macho_signatures(
-                            args.app,
-                            args.codesign,
-                        ),
+                        "stripped": strip_macho_signatures(args.app),
                     },
                     ensure_ascii=False,
                     indent=2,
