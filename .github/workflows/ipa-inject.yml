@@ -366,7 +366,9 @@ jobs:
                 candidates="$(
                   find "$deb_work/root" -type f -print |
                     while IFS= read -r candidate; do
-                      file "$candidate" | grep -q 'Mach-O' && printf '%s\n' "$candidate"
+                      if file "$candidate" | grep -q 'Mach-O'; then
+                        printf '%s\n' "$candidate"
+                      fi
                     done |
                     sort
                 )"
