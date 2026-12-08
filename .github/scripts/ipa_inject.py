@@ -26,7 +26,7 @@ from urllib.parse import urlsplit, urlunsplit
 MAX_ENTRIES = 100_000
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ENTRY_BYTES = 500 * 1024 * 1024
-DYLIB_NAME_PATTERN = re.compile(r"^AuthDylib\.dylib$")
+DYLIB_NAME_PATTERN = re.compile(r"^(?:AuthDylib|PluginPayload0[1-5])\.dylib$")
 BUNDLE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{1,254}$")
 VERSION_PATTERN = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
 CONFIG_SIZE = 96
