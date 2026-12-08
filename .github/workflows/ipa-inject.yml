@@ -82,6 +82,11 @@ on:
         required: false
         default: ''
         type: string
+      plugin_manifest:
+        description: Optional JSON manifest for multiple injection plugins
+        required: false
+        default: '[]'
+        type: string
       server_url:
         description: Fixed authorization server URL (http://ios.m3a.cn or https://ios.m3a.cn)
         required: true
@@ -107,6 +112,7 @@ env:
   SOURCE_ASSET: ${{ inputs.source_asset }}
   APP_ICON_ASSET: ${{ inputs.app_icon_asset }}
   PLUGIN_ASSET: ${{ inputs.plugin_asset }}
+  PLUGIN_MANIFEST: ${{ inputs.plugin_manifest }}
   DYLIB_NAME: ${{ inputs.dylib_name }}
   OUTPUT_NAME: iosforge-${{ inputs.request_id }}-injected-unsigned.ipa
 
@@ -135,6 +141,7 @@ jobs:
           APP_ICON_ASSET: ${{ inputs.app_icon_asset }}
           APP_ICON_SHA256: ${{ inputs.app_icon_sha256 }}
           PLUGIN_SHA256: ${{ inputs.plugin_sha256 }}
+          PLUGIN_MANIFEST: ${{ inputs.plugin_manifest }}
         run: |
           set -euo pipefail
           [[ "$REQUEST_ID" =~ ^[A-Za-z0-9-]{8,64}$ ]] || { echo "Invalid request_id"; exit 1; }
@@ -159,12 +166,59 @@ jobs:
           else
             test -z "$APP_ICON_SHA256" || { echo "Icon hash requires an icon asset"; exit 1; }
           fi
-          if [[ -n "$PLUGIN_ASSET" ]]; then
-            [[ "$PLUGIN_ASSET" =~ ^plugin\.(dylib|deb)$ ]] || { echo "Invalid plugin_asset"; exit 1; }
-            [[ "$PLUGIN_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Invalid plugin_sha256"; exit 1; }
-          else
-            test -z "$PLUGIN_SHA256" || { echo "Plugin hash requires a plugin asset"; exit 1; }
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          raw = os.environ.get("PLUGIN_MANIFEST", "").strip()
+          legacy_asset = os.environ.get("PLUGIN_ASSET", "").strip()
+          legacy_sha = os.environ.get("PLUGIN_SHA256", "").strip()
+          entries = []
+          if raw and raw != "[]":
+              try:
+                  entries = json.loads(raw)
+              except json.JSONDecodeError as error:
+                  raise SystemExit(f"Invalid plugin_manifest JSON: {error}")
+              if not isinstance(entries, list):
+                  raise SystemExit("plugin_manifest must be a JSON array")
+          elif legacy_asset:
+              entries = [{
+                  "index": 1,
+                  "name": legacy_asset,
+                  "asset": legacy_asset,
+                  "sha256": legacy_sha,
+              }]
+
+          normalized = []
+          seen = set()
+          for index, item in enumerate(entries, 1):
+              if not isinstance(item, dict):
+                  raise SystemExit("plugin_manifest entries must be objects")
+              asset = str(item.get("asset", "")).strip()
+              sha = str(item.get("sha256", "")).strip().lower()
+              name = str(item.get("name", asset)).strip() or asset
+              if not re.fullmatch(r"plugin(?:-\d{2})?\.(?:dylib|deb)", asset):
+                  raise SystemExit(f"Invalid plugin asset: {asset}")
+              if not re.fullmatch(r"[0-9a-f]{64}", sha):
+                  raise SystemExit(f"Invalid plugin SHA-256: {asset}")
+              if asset in seen:
+                  raise SystemExit(f"Duplicate plugin asset: {asset}")
+              seen.add(asset)
+              normalized.append({
+                  "index": index,
+                  "name": name,
+                  "asset": asset,
+                  "sha256": sha,
+              })
+          if len(normalized) > 5:
+              raise SystemExit("At most five injection plugins are supported")
+          Path(os.environ["RUNNER_TEMP"], "plugin-manifest.json").write_text(
+              json.dumps(normalized, ensure_ascii=False),
+              encoding="utf-8",
+          )
+          PY
           if [[ "$SOURCE_KIND" = "xcode" ]]; then
             test "$SOURCE_ASSET" = "source.zip" || { echo "Xcode input must be source.zip"; exit 1; }
           else
@@ -178,7 +232,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA256: ${{ inputs.source_sha256 }}
           APP_ICON_SHA256: ${{ inputs.app_icon_sha256 }}
-          PLUGIN_SHA256: ${{ inputs.plugin_sha256 }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/ipa-input"
@@ -206,19 +259,32 @@ jobs:
             icon_expected="$(printf '%s' "$APP_ICON_SHA256" | tr '[:upper:]' '[:lower:]')"
             test "$icon_actual" = "$icon_expected" || { echo "App icon SHA-256 mismatch"; exit 1; }
           fi
-          if [[ -n "$PLUGIN_ASSET" ]]; then
+          while IFS=$'\t' read -r plugin_asset plugin_sha; do
+            [[ -n "$plugin_asset" ]] || continue
             gh release download "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
-              --pattern "$PLUGIN_ASSET" \
+              --pattern "$plugin_asset" \
               --dir "$RUNNER_TEMP/ipa-input" \
               --clobber
-            plugin_path="$RUNNER_TEMP/ipa-input/$PLUGIN_ASSET"
+            plugin_path="$RUNNER_TEMP/ipa-input/$plugin_asset"
             test -f "$plugin_path" || { echo "Downloaded plugin is missing"; exit 1; }
             plugin_actual="$(shasum -a 256 "$plugin_path" | awk '{print $1}')"
             plugin_actual="$(printf '%s' "$plugin_actual" | tr '[:upper:]' '[:lower:]')"
-            plugin_expected="$(printf '%s' "$PLUGIN_SHA256" | tr '[:upper:]' '[:lower:]')"
+            plugin_expected="$(printf '%s' "$plugin_sha" | tr '[:upper:]' '[:lower:]')"
             test "$plugin_actual" = "$plugin_expected" || { echo "Plugin SHA-256 mismatch"; exit 1; }
-          fi
+          done < <(
+            python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = json.loads(
+              Path(os.environ["RUNNER_TEMP"], "plugin-manifest.json").read_text(encoding="utf-8")
+          )
+          for item in manifest:
+              print(f"{item['asset']}\t{item['sha256']}")
+          PY
+          )
           if [[ "$SOURCE_KIND" = "xcode" ]]; then
             mkdir -p "$GITHUB_WORKSPACE/ipa-work/source"
             python3 .github/scripts/ipa_inject.py extract-source \
@@ -259,47 +325,71 @@ jobs:
             "$AUTH_APP_KEY"
           test -f "$RUNNER_TEMP/authdylib/AuthDylib.dylib"
       - name: Prepare optional injection plugin
-        if: inputs.plugin_asset != ''
         shell: bash
         run: |
           set -euo pipefail
-          source_plugin="$RUNNER_TEMP/ipa-input/$PLUGIN_ASSET"
-          test -f "$source_plugin" || { echo "Downloaded plugin is missing"; exit 1; }
-          if [[ "$PLUGIN_ASSET" == *.deb ]]; then
-            work="$RUNNER_TEMP/plugin-deb"
-            rm -rf "$work"
-            mkdir -p "$work/ar" "$work/root"
-            (
-              cd "$work/ar"
-              ar -x "$source_plugin"
-            )
-            data_archive="$(find "$work/ar" -maxdepth 1 -type f -name 'data.tar.*' -print -quit)"
-            test -n "$data_archive" || { echo "Debian package has no data archive"; exit 1; }
-            tar -xf "$data_archive" -C "$work/root"
-            mapfile -t candidates < <(find "$work/root" -type f -name '*.dylib' -print | sort)
-            if [[ ${#candidates[@]} -eq 0 ]]; then
-              mapfile -t candidates < <(
-                find "$work/root" -type f -print |
-                  while IFS= read -r candidate; do
-                    file "$candidate" | grep -q 'Mach-O' && printf '%s\n' "$candidate"
-                  done |
-                  sort
+          work="$RUNNER_TEMP/plugins"
+          rm -rf "$work"
+          mkdir -p "$work"
+          : > "$RUNNER_TEMP/plugin-prepared.tsv"
+          python3 - <<'PY' > "$RUNNER_TEMP/plugin-input.tsv"
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = json.loads(
+              Path(os.environ["RUNNER_TEMP"], "plugin-manifest.json").read_text(encoding="utf-8")
+          )
+          for item in manifest:
+              name = str(item.get("name") or item["asset"]).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+              print(f"{item['asset']}\t{name}")
+          PY
+          index=0
+          while IFS=$'\t' read -r asset original_name; do
+            [[ -n "$asset" ]] || continue
+            index=$((index + 1))
+            source_plugin="$RUNNER_TEMP/ipa-input/$asset"
+            test -f "$source_plugin" || { echo "Downloaded plugin is missing: $asset"; exit 1; }
+            if [[ "$asset" == *.deb ]]; then
+              deb_work="$RUNNER_TEMP/plugin-deb-$index"
+              rm -rf "$deb_work"
+              mkdir -p "$deb_work/ar" "$deb_work/root"
+              (
+                cd "$deb_work/ar"
+                ar -x "$source_plugin"
               )
+              data_archive="$(find "$deb_work/ar" -maxdepth 1 -type f -name 'data.tar.*' -print -quit)"
+              test -n "$data_archive" || { echo "Debian package has no data archive: $asset"; exit 1; }
+              tar -xf "$data_archive" -C "$deb_work/root"
+              candidates="$(find "$deb_work/root" -type f -name '*.dylib' -print | sort)"
+              if [[ -z "$candidates" ]]; then
+                candidates="$(
+                  find "$deb_work/root" -type f -print |
+                    while IFS= read -r candidate; do
+                      file "$candidate" | grep -q 'Mach-O' && printf '%s\n' "$candidate"
+                    done |
+                    sort
+                )"
+              fi
+              candidate_count="$(printf '%s\n' "$candidates" | sed '/^$/d' | wc -l | tr -d ' ')"
+              if [[ "$candidate_count" -eq 0 ]]; then
+                echo "No Mach-O dylib found in .deb: $asset"
+                exit 1
+              fi
+              if [[ "$candidate_count" -gt 1 ]]; then
+                printf 'Multiple dylibs found in %s:\n%s\n' "$asset" "$candidates"
+                exit 1
+              fi
+              plugin_path="$(printf '%s\n' "$candidates" | sed -n '1p')"
+            else
+              plugin_path="$source_plugin"
             fi
-            if [[ ${#candidates[@]} -eq 0 ]]; then
-              echo "No Mach-O dylib found in .deb"
-              exit 1
-            fi
-            if [[ ${#candidates[@]} -gt 1 ]]; then
-              printf 'Multiple dylibs found in .deb:\n%s\n' "${candidates[@]}"
-              exit 1
-            fi
-            plugin_path="${candidates[0]}"
-          else
-            plugin_path="$source_plugin"
-          fi
-          file "$plugin_path" | grep -q 'Mach-O' || { echo "Injection plugin is not Mach-O"; exit 1; }
-          echo "PLUGIN_DYLIB_PATH=$plugin_path" >> "$GITHUB_ENV"
+            file "$plugin_path" | grep -q 'Mach-O' || { echo "Injection plugin is not Mach-O: $asset"; exit 1; }
+            target="$work/plugin-$(printf '%02d' "$index").dylib"
+            cp "$plugin_path" "$target"
+            dylib_name="PluginPayload$(printf '%02d' "$index").dylib"
+            printf '%s\t%s\t%s\n' "$target" "$dylib_name" "$original_name" >> "$RUNNER_TEMP/plugin-prepared.tsv"
+          done < "$RUNNER_TEMP/plugin-input.tsv"
       - name: Validate direct IPA structure
         if: inputs.source_kind == 'ipa'
         shell: bash
@@ -378,15 +468,19 @@ jobs:
             "$RUNNER_TEMP/insert_dylib" \
             --dylib-name "$DYLIB_NAME")"
           otool -L "$executable" | grep -F "@executable_path/Frameworks/$DYLIB_NAME"
-          if [[ -n "$PLUGIN_ASSET" ]]; then
-            test -f "$PLUGIN_DYLIB_PATH"
+          plugin_count=0
+          while IFS=$'\t' read -r plugin_path dylib_name original_name; do
+            [[ -n "$plugin_path" ]] || continue
+            test -f "$plugin_path"
             executable="$(python3 .github/scripts/ipa_inject.py inject \
               "$app" \
-              "$PLUGIN_DYLIB_PATH" \
+              "$plugin_path" \
               "$RUNNER_TEMP/insert_dylib" \
-              --dylib-name "PluginPayload.dylib")"
-            otool -L "$executable" | grep -F "@executable_path/Frameworks/PluginPayload.dylib"
-          fi
+              --dylib-name "$dylib_name")"
+            otool -L "$executable" | grep -F "@executable_path/Frameworks/$dylib_name"
+            plugin_count=$((plugin_count + 1))
+          done < "$RUNNER_TEMP/plugin-prepared.tsv"
+          echo "PLUGIN_COUNT=$plugin_count" >> "$GITHUB_ENV"
           python3 .github/scripts/ipa_inject.py strip-macho-signatures "$app" \
             | tee "$RUNNER_TEMP/macho-signatures-stripped.json"
           python3 .github/scripts/ipa_inject.py verify-unsigned-macho "$app" \
@@ -415,15 +509,14 @@ jobs:
           test -f "$executable"
           otool -L "$executable" | grep -F "@executable_path/Frameworks/$DYLIB_NAME"
           test -f "$(dirname "$executable")/Frameworks/$DYLIB_NAME"
-          if [[ -n "$PLUGIN_ASSET" ]]; then
-            otool -L "$executable" | grep -F "@executable_path/Frameworks/PluginPayload.dylib"
-            test -f "$(dirname "$executable")/Frameworks/PluginPayload.dylib"
-          fi
+          while IFS=$'\t' read -r plugin_path dylib_name original_name; do
+            [[ -n "$plugin_path" ]] || continue
+            otool -L "$executable" | grep -F "@executable_path/Frameworks/$dylib_name"
+            test -f "$(dirname "$executable")/Frameworks/$dylib_name"
+            file "$(dirname "$executable")/Frameworks/$dylib_name"
+          done < "$RUNNER_TEMP/plugin-prepared.tsv"
           python3 .github/scripts/ipa_inject.py verify-unsigned-macho "$app"
           file "$executable" "$(dirname "$executable")/Frameworks/$DYLIB_NAME"
-          if [[ -n "$PLUGIN_ASSET" ]]; then
-            file "$(dirname "$executable")/Frameworks/PluginPayload.dylib"
-          fi
           plutil -p "$app/Info.plist" | tee "$RUNNER_TEMP/final-info-plist.txt"
       - name: Upload unsigned IPA to private release
         shell: bash
@@ -444,7 +537,7 @@ jobs:
             echo "- Version: \`${{ inputs.short_version }}\`"
             echo "- Build: \`${{ inputs.build_number }}\`"
             echo "- Icon: \`$APP_ICON_ASSET\`"
-            echo "- Plugin: \`${PLUGIN_ASSET:-none}\`"
+            echo "- Plugins: \`${PLUGIN_COUNT:-0}\`"
             echo "- Size: \`$size\` bytes"
             echo "- SHA-256: \`$sha\`"
             echo "- Signing: unsigned (all Mach-O embedded signatures removed)"
