@@ -160,7 +160,7 @@ jobs:
             test -z "$APP_ICON_SHA256" || { echo "Icon hash requires an icon asset"; exit 1; }
           fi
           if [[ -n "$PLUGIN_ASSET" ]]; then
-            test "$PLUGIN_ASSET" = "plugin.dylib" || { echo "Invalid plugin_asset"; exit 1; }
+            [[ "$PLUGIN_ASSET" =~ ^plugin\.(dylib|deb)$ ]] || { echo "Invalid plugin_asset"; exit 1; }
             [[ "$PLUGIN_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Invalid plugin_sha256"; exit 1; }
           else
             test -z "$PLUGIN_SHA256" || { echo "Plugin hash requires a plugin asset"; exit 1; }
@@ -258,6 +258,48 @@ jobs:
             "$AUTH_SERVER_URL" \
             "$AUTH_APP_KEY"
           test -f "$RUNNER_TEMP/authdylib/AuthDylib.dylib"
+      - name: Prepare optional injection plugin
+        if: inputs.plugin_asset != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_plugin="$RUNNER_TEMP/ipa-input/$PLUGIN_ASSET"
+          test -f "$source_plugin" || { echo "Downloaded plugin is missing"; exit 1; }
+          if [[ "$PLUGIN_ASSET" == *.deb ]]; then
+            work="$RUNNER_TEMP/plugin-deb"
+            rm -rf "$work"
+            mkdir -p "$work/ar" "$work/root"
+            (
+              cd "$work/ar"
+              ar -x "$source_plugin"
+            )
+            data_archive="$(find "$work/ar" -maxdepth 1 -type f -name 'data.tar.*' -print -quit)"
+            test -n "$data_archive" || { echo "Debian package has no data archive"; exit 1; }
+            tar -xf "$data_archive" -C "$work/root"
+            mapfile -t candidates < <(find "$work/root" -type f -name '*.dylib' -print | sort)
+            if [[ ${#candidates[@]} -eq 0 ]]; then
+              mapfile -t candidates < <(
+                find "$work/root" -type f -print |
+                  while IFS= read -r candidate; do
+                    file "$candidate" | grep -q 'Mach-O' && printf '%s\n' "$candidate"
+                  done |
+                  sort
+              )
+            fi
+            if [[ ${#candidates[@]} -eq 0 ]]; then
+              echo "No Mach-O dylib found in .deb"
+              exit 1
+            fi
+            if [[ ${#candidates[@]} -gt 1 ]]; then
+              printf 'Multiple dylibs found in .deb:\n%s\n' "${candidates[@]}"
+              exit 1
+            fi
+            plugin_path="${candidates[0]}"
+          else
+            plugin_path="$source_plugin"
+          fi
+          file "$plugin_path" | grep -q 'Mach-O' || { echo "Injection plugin is not Mach-O"; exit 1; }
+          echo "PLUGIN_DYLIB_PATH=$plugin_path" >> "$GITHUB_ENV"
       - name: Validate direct IPA structure
         if: inputs.source_kind == 'ipa'
         shell: bash
@@ -337,9 +379,10 @@ jobs:
             --dylib-name "$DYLIB_NAME")"
           otool -L "$executable" | grep -F "@executable_path/Frameworks/$DYLIB_NAME"
           if [[ -n "$PLUGIN_ASSET" ]]; then
+            test -f "$PLUGIN_DYLIB_PATH"
             executable="$(python3 .github/scripts/ipa_inject.py inject \
               "$app" \
-              "$RUNNER_TEMP/ipa-input/$PLUGIN_ASSET" \
+              "$PLUGIN_DYLIB_PATH" \
               "$RUNNER_TEMP/insert_dylib" \
               --dylib-name "PluginPayload.dylib")"
             otool -L "$executable" | grep -F "@executable_path/Frameworks/PluginPayload.dylib"
