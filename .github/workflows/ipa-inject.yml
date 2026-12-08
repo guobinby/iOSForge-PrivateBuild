@@ -57,10 +57,15 @@ on:
         required: false
         default: ''
         type: string
-      dylib_name:
-        description: Injected dylib filename (default AuthDylib.dylib)
+      framework_name:
+        description: Injected authorization framework name
         required: false
-        default: AuthDylib.dylib
+        default: AuthDylib.framework
+        type: string
+      dylib_name:
+        description: Legacy injected dylib filename
+        required: false
+        default: ''
         type: string
       app_icon_asset:
         description: Optional private release icon asset
@@ -113,6 +118,7 @@ env:
   APP_ICON_ASSET: ${{ inputs.app_icon_asset }}
   PLUGIN_ASSET: ${{ inputs.plugin_asset }}
   PLUGIN_MANIFEST: ${{ inputs.plugin_manifest }}
+  FRAMEWORK_NAME: ${{ inputs.framework_name }}
   DYLIB_NAME: ${{ inputs.dylib_name }}
   OUTPUT_NAME: iosforge-${{ inputs.request_id }}-injected-unsigned.ipa
 
@@ -135,6 +141,7 @@ jobs:
           SOURCE_SHA256: ${{ inputs.source_sha256 }}
           AUTH_SERVER_URL: ${{ inputs.server_url }}
           AUTH_APP_KEY: ${{ inputs.app_key }}
+          FRAMEWORK_NAME: ${{ inputs.framework_name }}
           BUNDLE_ID: ${{ inputs.bundle_id }}
           SHORT_VERSION: ${{ inputs.short_version }}
           BUILD_NUMBER: ${{ inputs.build_number }}
@@ -156,7 +163,11 @@ jobs:
               exit 1
               ;;
           esac
-          test "$DYLIB_NAME" = "AuthDylib.dylib" || { echo "Invalid dylib_name"; exit 1; }
+          [[ "$FRAMEWORK_NAME" =~ ^[A-Za-z][A-Za-z0-9._-]{0,63}\.framework$ ]] || { echo "Invalid framework_name"; exit 1; }
+          test "$FRAMEWORK_NAME" = "AuthDylib.framework" || { echo "Unsupported framework_name"; exit 1; }
+          if [[ -n "$DYLIB_NAME" ]]; then
+            test "$DYLIB_NAME" = "AuthDylib.dylib" || { echo "Invalid legacy dylib_name"; exit 1; }
+          fi
           [[ -z "$BUNDLE_ID" || "$BUNDLE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{1,254}$ ]] || { echo "Invalid bundle_id"; exit 1; }
           [[ -z "$SHORT_VERSION" || "$SHORT_VERSION" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || { echo "Invalid short_version"; exit 1; }
           [[ -z "$BUILD_NUMBER" || "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,3}$ ]] || { echo "Invalid build_number"; exit 1; }
@@ -193,6 +204,7 @@ jobs:
 
           normalized = []
           seen = set()
+          seen_dylib_names = set()
           for index, item in enumerate(entries, 1):
               if not isinstance(item, dict):
                   raise SystemExit("plugin_manifest entries must be objects")
@@ -201,6 +213,12 @@ jobs:
               name = str(item.get("name", asset)).strip() or asset
               if not re.fullmatch(r"plugin(?:-\d{2})?\.(?:dylib|deb)", asset):
                   raise SystemExit(f"Invalid plugin asset: {asset}")
+              if asset.endswith(".dylib"):
+                  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.dylib", name):
+                      raise SystemExit(f"Invalid plugin dylib name: {name}")
+                  if name.lower() in seen_dylib_names:
+                      raise SystemExit(f"Duplicate plugin dylib name: {name}")
+                  seen_dylib_names.add(name.lower())
               if not re.fullmatch(r"[0-9a-f]{64}", sha):
                   raise SystemExit(f"Invalid plugin SHA-256: {asset}")
               if asset in seen:
@@ -344,6 +362,7 @@ jobs:
               name = str(item.get("name") or item["asset"]).replace("\t", " ").replace("\r", " ").replace("\n", " ")
               print(f"{item['asset']}\t{name}")
           PY
+          : > "$RUNNER_TEMP/plugin-names.txt"
           index=0
           while IFS=$'\t' read -r asset original_name; do
             [[ -n "$asset" ]] || continue
@@ -383,13 +402,19 @@ jobs:
                 exit 1
               fi
               plugin_path="$(printf '%s\n' "$candidates" | sed -n '1p')"
+              dylib_name="PluginPayload$(printf '%02d' "$index").dylib"
             else
               plugin_path="$source_plugin"
+              dylib_name="$original_name"
             fi
+            if grep -Fqx "$dylib_name" "$RUNNER_TEMP/plugin-names.txt"; then
+              echo "Duplicate injection dylib name: $dylib_name"
+              exit 1
+            fi
+            printf '%s\n' "$dylib_name" >> "$RUNNER_TEMP/plugin-names.txt"
             file "$plugin_path" | grep -q 'Mach-O' || { echo "Injection plugin is not Mach-O: $asset"; exit 1; }
-            target="$work/plugin-$(printf '%02d' "$index").dylib"
+            target="$work/$dylib_name"
             cp "$plugin_path" "$target"
-            dylib_name="PluginPayload$(printf '%02d' "$index").dylib"
             printf '%s\t%s\t%s\n' "$target" "$dylib_name" "$original_name" >> "$RUNNER_TEMP/plugin-prepared.tsv"
           done < "$RUNNER_TEMP/plugin-input.tsv"
       - name: Validate direct IPA structure
@@ -430,7 +455,7 @@ jobs:
           ipa_count="$(find "$RUNNER_TEMP/base-app" -maxdepth 1 -type f -name '*.ipa' | wc -l | tr -d ' ')"
           test "$ipa_count" -eq 1 || { echo "Expected one unsigned IPA"; exit 1; }
           find "$RUNNER_TEMP/base-app" -maxdepth 1 -type f -name '*.ipa' -print -quit > "$RUNNER_TEMP/base-ipa-path"
-      - name: Customize bundle, inject dylib, and repackage
+      - name: Customize bundle, inject framework and plugins, and repackage
         shell: bash
         env:
           BUNDLE_ID: ${{ inputs.bundle_id }}
@@ -464,12 +489,13 @@ jobs:
             python3 .github/scripts/ipa_inject.py modify-bundle "$app" \
               | tee "$RUNNER_TEMP/bundle-info.json"
           fi
-          executable="$(python3 .github/scripts/ipa_inject.py inject \
+          executable="$(python3 .github/scripts/ipa_inject.py inject-framework \
             "$app" \
             "$RUNNER_TEMP/authdylib/AuthDylib.dylib" \
             "$RUNNER_TEMP/insert_dylib" \
-            --dylib-name "$DYLIB_NAME")"
-          otool -L "$executable" | grep -F "@executable_path/Frameworks/$DYLIB_NAME"
+            --framework-name "$FRAMEWORK_NAME")"
+          framework_executable="${FRAMEWORK_NAME%.framework}"
+          otool -L "$executable" | grep -F "@executable_path/Frameworks/$FRAMEWORK_NAME/$framework_executable"
           plugin_count=0
           while IFS=$'\t' read -r plugin_path dylib_name original_name; do
             [[ -n "$plugin_path" ]] || continue
@@ -494,7 +520,7 @@ jobs:
           echo "APP_EXECUTABLE_NAME=$executable_name" >> "$GITHUB_ENV"
           python3 .github/scripts/ipa_inject.py verify-ipa "$output" \
             --executable "$executable_name" \
-            --dylib-name "$DYLIB_NAME"
+            --framework-name "$FRAMEWORK_NAME"
           unzip -tq "$output"
           shasum -a 256 "$output"
       - name: Verify injected load command from final IPA
@@ -509,8 +535,11 @@ jobs:
           test -n "$app"
           executable="$app/$APP_EXECUTABLE_NAME"
           test -f "$executable"
-          otool -L "$executable" | grep -F "@executable_path/Frameworks/$DYLIB_NAME"
-          test -f "$(dirname "$executable")/Frameworks/$DYLIB_NAME"
+          framework_executable="${FRAMEWORK_NAME%.framework}"
+          otool -L "$executable" | grep -F "@executable_path/Frameworks/$FRAMEWORK_NAME/$framework_executable"
+          test -f "$(dirname "$executable")/Frameworks/$FRAMEWORK_NAME/$framework_executable"
+          test -f "$(dirname "$executable")/Frameworks/$FRAMEWORK_NAME/Info.plist"
+          plutil -lint "$(dirname "$executable")/Frameworks/$FRAMEWORK_NAME/Info.plist"
           while IFS=$'\t' read -r plugin_path dylib_name original_name; do
             [[ -n "$plugin_path" ]] || continue
             otool -L "$executable" | grep -F "@executable_path/Frameworks/$dylib_name"
@@ -518,7 +547,7 @@ jobs:
             file "$(dirname "$executable")/Frameworks/$dylib_name"
           done < "$RUNNER_TEMP/plugin-prepared.tsv"
           python3 .github/scripts/ipa_inject.py verify-unsigned-macho "$app"
-          file "$executable" "$(dirname "$executable")/Frameworks/$DYLIB_NAME"
+          file "$executable" "$(dirname "$executable")/Frameworks/$FRAMEWORK_NAME/$framework_executable"
           plutil -p "$app/Info.plist" | tee "$RUNNER_TEMP/final-info-plist.txt"
       - name: Upload unsigned IPA to private release
         shell: bash
@@ -534,7 +563,7 @@ jobs:
             echo "### IPA build complete"
             echo
             echo "- File: \`$OUTPUT_NAME\`"
-            echo "- Dylib: \`$DYLIB_NAME\`"
+            echo "- Framework: \`$FRAMEWORK_NAME\`"
             echo "- Bundle ID: \`${{ inputs.bundle_id }}\`"
             echo "- Version: \`${{ inputs.short_version }}\`"
             echo "- Build: \`${{ inputs.build_number }}\`"

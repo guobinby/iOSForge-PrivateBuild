@@ -26,7 +26,8 @@ from urllib.parse import urlsplit, urlunsplit
 MAX_ENTRIES = 100_000
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ENTRY_BYTES = 500 * 1024 * 1024
-DYLIB_NAME_PATTERN = re.compile(r"^(?:AuthDylib|PluginPayload0[1-5])\.dylib$")
+DYLIB_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.dylib$")
+FRAMEWORK_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,63}\.framework$")
 BUNDLE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{1,254}$")
 VERSION_PATTERN = re.compile(r"^[0-9]+(?:\.[0-9]+){0,3}$")
 CONFIG_SIZE = 96
@@ -78,6 +79,13 @@ def validate_dylib_name(value: str) -> str:
     value = value.strip()
     if not DYLIB_NAME_PATTERN.fullmatch(value):
         raise InjectionError("Injected dylib name is invalid")
+    return value
+
+
+def validate_framework_name(value: str) -> str:
+    value = value.strip()
+    if not FRAMEWORK_NAME_PATTERN.fullmatch(value):
+        raise InjectionError("Injected framework name is invalid")
     return value
 
 
@@ -941,6 +949,73 @@ def inject_executable(
     return executable
 
 
+def inject_framework(
+    app: Path,
+    dylib: Path,
+    insert_dylib: Path,
+    framework_name: str,
+) -> Path:
+    if app.suffix != ".app" or not app.is_dir():
+        raise InjectionError(f"Expected one .app directory: {app}")
+    if not dylib.is_file() or not insert_dylib.is_file():
+        raise InjectionError("Framework binary or insert_dylib executable is missing")
+    framework_name = validate_framework_name(framework_name)
+    framework_executable = framework_name[: -len(".framework")]
+    load_path = (
+        f"@executable_path/Frameworks/{framework_name}/{framework_executable}"
+    )
+    executable_name = read_bundle_executable(app / "Info.plist")
+    executable = app / executable_name
+    if not executable.is_file():
+        raise InjectionError(f"Bundle executable does not exist: {executable_name}")
+    app_archs = macho_architectures(executable)
+    framework_archs = macho_architectures(dylib)
+    if not app_archs.intersection(framework_archs):
+        raise InjectionError(
+            f"No compatible architecture: app={sorted(app_archs)}, "
+            f"framework={sorted(framework_archs)}"
+        )
+
+    framework = app / "Frameworks" / framework_name
+    if framework.exists() or framework.is_symlink():
+        raise InjectionError(f"Host app already contains Frameworks/{framework_name}")
+    framework.mkdir(parents=True)
+    destination = framework / framework_executable
+    shutil.copy2(dylib, destination)
+    os.chmod(destination, 0o755)
+    info = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleExecutable": framework_executable,
+        "CFBundleIdentifier": f"com.iosforge.{framework_executable}",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": framework_executable,
+        "CFBundlePackageType": "FMWK",
+        "CFBundleShortVersionString": "1.0.0",
+        "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        "CFBundleVersion": "1",
+        "MinimumOSVersion": "12.0",
+    }
+    with (framework / "Info.plist").open("wb") as handle:
+        plistlib.dump(info, handle, fmt=plistlib.FMT_BINARY, sort_keys=False)
+
+    result = subprocess_run(
+        [
+            str(insert_dylib),
+            "--strip-codesig",
+            "--inplace",
+            "--all-yes",
+            load_path,
+            str(executable),
+        ],
+        capture=True,
+    )
+    if result.stdout:
+        print(result.stdout, end="", file=sys.stderr)
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    return executable
+
+
 def read_bundle_executable(info_plist: Path) -> str:
     result = subprocess_run(["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleExecutable", str(info_plist)], capture=True)
     value = result.stdout.strip()
@@ -996,6 +1071,7 @@ def verify_ipa(
     ipa: Path,
     executable_name: str | None = None,
     dylib_name: str | None = None,
+    framework_name: str | None = None,
 ) -> Path:
     with zipfile.ZipFile(ipa) as archive:
         if archive.testzip() is not None:
@@ -1009,11 +1085,21 @@ def verify_ipa(
             raise InjectionError("Final IPA must contain exactly one app")
         app = apps[0]
         if executable_name:
-            if not dylib_name:
-                raise InjectionError("Dylib name is required when verifying the executable")
-            dylib_name = validate_dylib_name(dylib_name)
+            if not dylib_name and not framework_name:
+                raise InjectionError(
+                    "Dylib or framework name is required when verifying the executable"
+                )
             prefix = f"Payload/{app}/"
-            required = {f"{prefix}{executable_name}", f"{prefix}Frameworks/{dylib_name}"}
+            required = {f"{prefix}{executable_name}"}
+            if dylib_name:
+                required.add(f"{prefix}Frameworks/{validate_dylib_name(dylib_name)}")
+            if framework_name:
+                framework_name = validate_framework_name(framework_name)
+                framework_executable = framework_name[: -len(".framework")]
+                required.add(
+                    f"{prefix}Frameworks/{framework_name}/{framework_executable}"
+                )
+                required.add(f"{prefix}Frameworks/{framework_name}/Info.plist")
             missing = sorted(required.difference(entries))
             if missing:
                 raise InjectionError("Final IPA is missing: " + ", ".join(missing))
@@ -1086,6 +1172,12 @@ def main() -> int:
     inject.add_argument("insert_dylib", type=Path)
     inject.add_argument("--dylib-name", required=True)
 
+    inject_framework_parser = subparsers.add_parser("inject-framework")
+    inject_framework_parser.add_argument("app", type=Path)
+    inject_framework_parser.add_argument("dylib", type=Path)
+    inject_framework_parser.add_argument("insert_dylib", type=Path)
+    inject_framework_parser.add_argument("--framework-name", required=True)
+
     package = subparsers.add_parser("package-ipa")
     package.add_argument("payload", type=Path)
     package.add_argument("output", type=Path)
@@ -1094,6 +1186,7 @@ def main() -> int:
     verify.add_argument("ipa", type=Path)
     verify.add_argument("--executable", default="")
     verify.add_argument("--dylib-name", default="")
+    verify.add_argument("--framework-name", default="")
 
     args = parser.parse_args()
     try:
@@ -1169,6 +1262,15 @@ def main() -> int:
                     args.dylib_name,
                 )
             )
+        elif args.command == "inject-framework":
+            print(
+                inject_framework(
+                    args.app,
+                    args.dylib,
+                    args.insert_dylib,
+                    args.framework_name,
+                )
+            )
         elif args.command == "package-ipa":
             package_ipa(args.payload, args.output)
             print(args.output.resolve())
@@ -1178,6 +1280,7 @@ def main() -> int:
                     args.ipa,
                     args.executable or None,
                     args.dylib_name or None,
+                    args.framework_name or None,
                 )
             )
         return 0

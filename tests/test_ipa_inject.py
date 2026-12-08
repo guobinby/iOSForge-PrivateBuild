@@ -36,6 +36,20 @@ def png_bytes(width: int, height: int) -> bytes:
     )
 
 
+def thin_macho_header() -> bytes:
+    return struct.pack(
+        "<IIIIIIII",
+        0xFEEDFACF,
+        0x0100000C,
+        0,
+        2,
+        1,
+        0,
+        0,
+        0,
+    )
+
+
 class IpaInjectTests(unittest.TestCase):
     def test_http_authorization_server_url_is_supported(self) -> None:
         self.assertEqual(
@@ -187,10 +201,16 @@ class IpaInjectTests(unittest.TestCase):
     def test_default_dylib_name_and_packaged_ipa(self) -> None:
         dylib_name = "AuthDylib.dylib"
         self.assertEqual(ipa_inject.validate_dylib_name(dylib_name), dylib_name)
+        self.assertEqual(
+            ipa_inject.validate_dylib_name("libAuthDylib.dylib"),
+            "libAuthDylib.dylib",
+        )
         with self.assertRaises(ipa_inject.InjectionError):
             ipa_inject.validate_dylib_name("../AuthDylib.dylib")
         with self.assertRaises(ipa_inject.InjectionError):
-            ipa_inject.validate_dylib_name("libAuthDylib.dylib")
+            ipa_inject.validate_dylib_name(".hidden.dylib")
+        with self.assertRaises(ipa_inject.InjectionError):
+            ipa_inject.validate_dylib_name("AuthDylib")
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -234,17 +254,7 @@ class IpaInjectTests(unittest.TestCase):
                     }
                 )
             )
-            header = struct.pack(
-                "<IIIIIIII",
-                0xFEEDFACF,
-                0x0100000C,
-                0,
-                2,
-                1,
-                0,
-                0,
-                0,
-            )
+            header = thin_macho_header()
             executable_data = header
             (app / "Demo").write_bytes(executable_data)
             source_dylib = root / "AuthDylib.dylib"
@@ -278,6 +288,115 @@ class IpaInjectTests(unittest.TestCase):
             self.assertTrue((app / "Frameworks" / "AuthDylib.dylib").is_file())
             self.assertEqual(executable.name, "Demo")
             self.assertIn(expected_load_path, captured[0])
+
+    def test_framework_name_validation(self) -> None:
+        self.assertEqual(
+            ipa_inject.validate_framework_name("AuthDylib.framework"),
+            "AuthDylib.framework",
+        )
+        for value in (
+            "../AuthDylib.framework",
+            "AuthDylib.dylib",
+            "Auth Dylib.framework",
+            ".framework",
+        ):
+            with self.assertRaises(ipa_inject.InjectionError):
+                ipa_inject.validate_framework_name(value)
+
+    def test_framework_load_path_and_bundle_are_created(self) -> None:
+        framework_name = "AuthDylib.framework"
+        expected_load_path = (
+            f"@executable_path/Frameworks/{framework_name}/AuthDylib"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "Demo.app"
+            app.mkdir()
+            (app / "Info.plist").write_bytes(
+                plistlib.dumps(
+                    {
+                        "CFBundleExecutable": "Demo",
+                        "CFBundleIdentifier": "com.example.demo",
+                    }
+                )
+            )
+            executable_data = thin_macho_header()
+            (app / "Demo").write_bytes(executable_data)
+            source_framework = root / "AuthDylib.dylib"
+            source_framework.write_bytes(executable_data)
+            insert_dylib = root / "insert_dylib"
+            insert_dylib.write_bytes(b"fake")
+
+            original_run = ipa_inject.subprocess_run
+            original_read = ipa_inject.read_bundle_executable
+            captured: list[list[str]] = []
+
+            def fake_run(command, capture=False):
+                values = [str(item) for item in command]
+                captured.append(values)
+                return subprocess.CompletedProcess(values, 0, "", "")
+
+            ipa_inject.subprocess_run = fake_run
+            ipa_inject.read_bundle_executable = lambda _path: "Demo"
+            try:
+                executable = ipa_inject.inject_framework(
+                    app,
+                    source_framework,
+                    insert_dylib,
+                    framework_name,
+                )
+            finally:
+                ipa_inject.subprocess_run = original_run
+                ipa_inject.read_bundle_executable = original_read
+
+            framework = app / "Frameworks" / framework_name
+            self.assertTrue((framework / "AuthDylib").is_file())
+            info = plistlib.loads((framework / "Info.plist").read_bytes())
+            self.assertEqual(info["CFBundleExecutable"], "AuthDylib")
+            self.assertEqual(info["CFBundlePackageType"], "FMWK")
+            self.assertEqual(executable.name, "Demo")
+            self.assertIn(expected_load_path, captured[0])
+
+    def test_verify_ipa_requires_framework_executable_and_info_plist(self) -> None:
+        framework_name = "AuthDylib.framework"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            payload = root / "Payload"
+            app = payload / "Demo.app"
+            framework = app / "Frameworks" / framework_name
+            framework.mkdir(parents=True)
+            (app / "Info.plist").write_bytes(
+                plistlib.dumps(
+                    {
+                        "CFBundleExecutable": "Demo",
+                        "CFBundleIdentifier": "com.example.demo",
+                    }
+                )
+            )
+            (app / "Demo").write_bytes(thin_macho_header())
+            (framework / "AuthDylib").write_bytes(thin_macho_header())
+            (framework / "Info.plist").write_bytes(
+                plistlib.dumps({"CFBundleExecutable": "AuthDylib"})
+            )
+            output = root / "result.ipa"
+            ipa_inject.package_ipa(payload, output)
+
+            extracted = ipa_inject.verify_ipa(
+                output,
+                "Demo",
+                framework_name=framework_name,
+            )
+            self.assertEqual(extracted.name, "Demo.app")
+
+            (framework / "Info.plist").unlink()
+            missing_output = root / "missing.ipa"
+            ipa_inject.package_ipa(payload, missing_output)
+            with self.assertRaises(ipa_inject.InjectionError):
+                ipa_inject.verify_ipa(
+                    missing_output,
+                    "Demo",
+                    framework_name=framework_name,
+                )
 
 
 if __name__ == "__main__":
