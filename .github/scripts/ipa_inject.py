@@ -66,6 +66,8 @@ MACHO_MAGICS = {
 LC_CODE_SIGNATURE = 0x1D
 FAT_MAGIC = 0xCAFEBABE
 FAT_MAGIC_64 = 0xCAFEBABF
+FAT_CIGAM = 0xBEBAFECA
+FAT_CIGAM_64 = 0xBFBAFECA
 
 
 class InjectionError(RuntimeError):
@@ -449,14 +451,18 @@ def macho_architectures(path: Path) -> set[str]:
         0x0100000C: "arm64",
         0x0100000C | 0x02000000: "arm64e",
     }
-    if magic_be in {0xCAFEBABE, 0xCAFEBABF}:
-        _, count = struct.unpack(">II", data[:8])
-        if count <= 0 or count > 64 or len(data) < 8 + count * 20:
+    fat_magics = {FAT_MAGIC, FAT_MAGIC_64, FAT_CIGAM, FAT_CIGAM_64}
+    if magic_be in fat_magics:
+        endian = ">" if magic_be in {FAT_MAGIC, FAT_MAGIC_64} else "<"
+        is_64 = magic_be in {FAT_MAGIC_64, FAT_CIGAM_64}
+        entry_size = 32 if is_64 else 20
+        _, count = struct.unpack_from(endian + "II", data, 0)
+        if count <= 0 or count > 64 or len(data) < 8 + count * entry_size:
             raise InjectionError(f"Invalid Mach-O FAT header: {path}")
         result: set[str] = set()
         for index in range(count):
-            offset = 8 + index * 20
-            cpu, _, _, _, _ = struct.unpack(">IIIII", data[offset:offset + 20])
+            offset = 8 + index * entry_size
+            cpu = struct.unpack_from(endian + "I", data, offset)[0]
             result.add(cpu_names.get(cpu, f"cpu-{cpu}"))
         return result
     little = struct.unpack("<I", data[:4])[0]
@@ -756,14 +762,16 @@ def _macho_slices(data: bytes) -> list[tuple[int, int]]:
     if len(data) < 4:
         raise InjectionError("Mach-O file is too small")
     magic = struct.unpack_from(">I", data, 0)[0]
-    if magic not in {FAT_MAGIC, FAT_MAGIC_64}:
+    fat_magics = {FAT_MAGIC, FAT_MAGIC_64, FAT_CIGAM, FAT_CIGAM_64}
+    if magic not in fat_magics:
         return [(0, len(data))]
 
-    is_64 = magic == FAT_MAGIC_64
+    endian = ">" if magic in {FAT_MAGIC, FAT_MAGIC_64} else "<"
+    is_64 = magic in {FAT_MAGIC_64, FAT_CIGAM_64}
     entry_size = 32 if is_64 else 20
     if len(data) < 8:
         raise InjectionError("Mach-O FAT header is truncated")
-    count = struct.unpack_from(">I", data, 4)[0]
+    count = struct.unpack_from(endian + "I", data, 4)[0]
     if count <= 0 or count > 64 or len(data) < 8 + count * entry_size:
         raise InjectionError("Mach-O FAT header is invalid")
 
@@ -772,11 +780,11 @@ def _macho_slices(data: bytes) -> list[tuple[int, int]]:
         offset = 8 + index * entry_size
         if is_64:
             _, _, slice_offset, slice_size, _, _ = struct.unpack_from(
-                ">IIQQII", data, offset
+                endian + "IIQQII", data, offset
             )
         else:
             _, _, slice_offset, slice_size, _ = struct.unpack_from(
-                ">IIIII", data, offset
+                endian + "IIIII", data, offset
             )
         if (
             slice_size <= 0
