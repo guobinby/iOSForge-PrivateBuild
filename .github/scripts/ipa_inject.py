@@ -192,13 +192,12 @@ def verify_auth_config(path: Path, server_url: str, app_key: str) -> None:
         raise InjectionError(f"AuthDylib does not exist: {path}")
     expected_url = normalize_server_url(server_url)
     expected_key = app_key.strip()
-    values: set[str] = set()
-    for match in re.finditer(rb"[A-Za-z0-9+/=_-]{128}", path.read_bytes()):
-        try:
-            values.add(decrypt_config(match.group().decode("ascii")))
-        except (InjectionError, UnicodeDecodeError):
-            continue
-    if expected_url not in values or expected_key not in values:
+    data = path.read_bytes()
+    expected_slots = (
+        encrypt_config(expected_url).encode("ascii"),
+        encrypt_config(expected_key).encode("ascii"),
+    )
+    if not all(slot in data for slot in expected_slots):
         raise InjectionError("Compiled AuthDylib config does not match the requested server and app key")
 
 
