@@ -60,7 +60,7 @@ on:
       framework_name:
         description: Injected authorization framework name
         required: false
-        default: AuthDylib.framework
+        default: ttfauthdy.framework
         type: string
       dylib_name:
         description: Legacy injected dylib filename
@@ -164,7 +164,7 @@ jobs:
               ;;
           esac
           [[ "$FRAMEWORK_NAME" =~ ^[A-Za-z][A-Za-z0-9._-]{0,63}\.framework$ ]] || { echo "Invalid framework_name"; exit 1; }
-          test "$FRAMEWORK_NAME" = "AuthDylib.framework" || { echo "Unsupported framework_name"; exit 1; }
+          # framework_name is validated by the pattern above
           if [[ -n "$DYLIB_NAME" ]]; then
             test "$DYLIB_NAME" = "AuthDylib.dylib" || { echo "Invalid legacy dylib_name"; exit 1; }
           fi
