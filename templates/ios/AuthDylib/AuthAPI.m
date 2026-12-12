@@ -203,6 +203,7 @@ static NSURL *AuthAPIURL(NSString *serverURL, NSString *path, NSArray<NSURLQuery
         resp.banned = [dataDict[@"banned"] boolValue];
         resp.expired = [dataDict[@"expired"] boolValue];
         resp.reason = dataDict[@"reason"] ?: @"";
+        resp.expireTime = [dataDict[@"expire_time"] integerValue];
         resp.expireDate = dataDict[@"expire_date"] ?: @"";
         resp.activateDate = dataDict[@"activate_date"] ?: @"";
         resp.totalDays = [dataDict[@"total_days"] integerValue];
@@ -285,8 +286,10 @@ static NSURL *AuthAPIURL(NSString *serverURL, NSString *path, NSArray<NSURLQuery
         AuthVerifyResponse *resp = [[AuthVerifyResponse alloc] init];
         resp.success = (code == 1);
         resp.message = msg;
+        resp.expired = [dataDict[@"expired"] boolValue];
         
         if (code == 1 && dataDict) {
+            resp.expireTime = [dataDict[@"expire_time"] integerValue];
             resp.expireDate = dataDict[@"expire_date"] ?: @"";
             resp.activateDate = dataDict[@"activate_date"] ?: @"";
             resp.totalDays = [dataDict[@"total_days"] integerValue];

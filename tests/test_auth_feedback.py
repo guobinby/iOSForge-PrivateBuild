@@ -158,6 +158,41 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("if (!self.silentAuth)", check_status)
         self.assertIn("[self persistAuthorization]", complete)
 
+    def test_expired_authorization_terminates_host_in_all_auth_paths(self) -> None:
+        manager = self.read_auth("AuthManager.m")
+        api_header = self.read_auth("AuthAPI.h")
+        api_source = self.read_auth("AuthAPI.m")
+        implementation = manager.index("@implementation AuthManager")
+        check_status = manager[
+            manager.index("- (void)checkStatusForGeneration:", implementation):
+            manager.index("- (void)showStatusForResponse:", implementation)
+        ]
+        verify = manager[
+            manager.index("- (void)verify:", implementation):
+            manager.index("- (void)cancelVerifyTimeout", implementation)
+        ]
+        heartbeat_start = manager.index("- (void)heartbeatCheck", implementation)
+        heartbeat = manager[heartbeat_start:manager.index("@end", heartbeat_start)]
+        termination = manager[
+            manager.index("- (void)terminateForExpiry", implementation):
+            manager.index("- (void)exitForExpiry", implementation)
+        ]
+
+        self.assertIn("#import <stdlib.h>", manager)
+        self.assertIn("exit(0)", manager)
+        self.assertIn("[strongSelf terminateForExpiry]", check_status)
+        self.assertIn("[strongSelf terminateForExpiry]", verify)
+        self.assertIn("[strongSelf terminateForExpiry]", heartbeat)
+        self.assertIn("scheduleExpiryCheckForTimestamp:response.expireTime", check_status)
+        self.assertIn("scheduleExpiryCheckForTimestamp:response.expireTime", verify)
+        self.assertIn("scheduleExpiryCheckForTimestamp:response.expireTime", heartbeat)
+        self.assertIn("[self clearPersistedAuthorization]", termination)
+        self.assertIn("会员已到期，应用将退出", termination)
+        self.assertIn("@property (nonatomic, assign) BOOL expired;", api_header)
+        self.assertIn("@property (nonatomic, assign) NSInteger expireTime;", api_header)
+        self.assertIn('resp.expired = [dataDict[@"expired"] boolValue];', api_source)
+        self.assertIn('resp.expireTime = [dataDict[@"expire_time"] integerValue];', api_source)
+
     def test_failed_card_keeps_overlay_open_and_shows_message(self) -> None:
         manager = self.read_auth("AuthManager.m")
         implementation = manager.index("@implementation AuthManager")

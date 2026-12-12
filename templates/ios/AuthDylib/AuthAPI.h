@@ -20,6 +20,7 @@
 @property (nonatomic, assign) BOOL banned;              // 是否封禁
 @property (nonatomic, assign) BOOL expired;             // 是否过期
 @property (nonatomic, copy) NSString *reason;           // 冻结/封禁原因
+@property (nonatomic, assign) NSInteger expireTime;     // 到期时间戳（0 表示永久）
 @property (nonatomic, copy) NSString *expireDate;       // 到期时间
 @property (nonatomic, copy) NSString *activateDate;     // 激活时间
 @property (nonatomic, assign) NSInteger totalDays;      // 总天数
@@ -28,7 +29,9 @@
 
 @interface AuthVerifyResponse : NSObject
 @property (nonatomic, assign) BOOL success;             // 是否成功
+@property (nonatomic, assign) BOOL expired;             // 是否已过期
 @property (nonatomic, copy) NSString *message;          // 提示消息
+@property (nonatomic, assign) NSInteger expireTime;     // 到期时间戳（0 表示永久）
 @property (nonatomic, copy) NSString *expireDate;       // 到期时间
 @property (nonatomic, copy) NSString *activateDate;     // 激活时间
 @property (nonatomic, assign) NSInteger totalDays;      // 总天数

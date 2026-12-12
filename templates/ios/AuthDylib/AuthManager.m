@@ -10,6 +10,8 @@
 #import "AuthRuntimeConfig.h"
 #import "DeviceInfo.h"
 
+#import <stdlib.h>
+
 static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 
 @interface AuthManager ()
@@ -23,6 +25,9 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 @property (nonatomic, assign) NSUInteger verifyGeneration;
 @property (nonatomic, strong) dispatch_block_t verifyTimeoutWorkItem;
 @property (nonatomic, assign) BOOL silentAuth;
+@property (nonatomic, assign) BOOL terminatingForExpiry;
+@property (nonatomic, assign) NSInteger authorizationExpireTime;
+@property (nonatomic, strong) dispatch_block_t expiryWorkItem;
 
 - (void)startAuthOnMainThread;
 - (void)fetchConfigForGeneration:(NSUInteger)generation;
@@ -39,6 +44,11 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 - (void)showFirstVerificationSuccess:(NSString *)expireDate;
 - (void)verify:(NSString *)cardKey;
 - (void)cancelVerifyTimeout;
+- (void)scheduleExpiryCheckForTimestamp:(NSInteger)expireTime;
+- (void)scheduleNextExpiryCheck;
+- (void)cancelExpiryCheck;
+- (void)terminateForExpiry;
+- (void)exitForExpiry;
 - (void)startHeartbeat;
 - (void)stopHeartbeat;
 - (void)heartbeatCheck;
@@ -80,6 +90,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     self.verifyGeneration += 1;
     [self cancelVerifyTimeout];
     [self stopHeartbeat];
+    [self cancelExpiryCheck];
 
     self.deviceID = [DeviceInfo getUDID];
     self.heartbeatInFlight = NO;
@@ -159,12 +170,19 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
             return;
         }
 
+        NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        if (response.expired || (response.expireTime > 0 && response.expireTime <= now)) {
+            [strongSelf terminateForExpiry];
+            return;
+        }
+
         if (response.authorized) {
+            [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
             [strongSelf completeAuthorization];
             return;
         }
 
-        if (response.frozen || response.banned || response.expired) {
+        if (response.frozen || response.banned) {
             [strongSelf showStatusForResponse:response];
             return;
         }
@@ -174,7 +192,12 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 }
 
 - (void)showStatusForResponse:(AuthStatusResponse *)response {
+    if (response.expired) {
+        [self terminateForExpiry];
+        return;
+    }
     [self clearPersistedAuthorization];
+    [self cancelExpiryCheck];
     NSString *title = @"授权验证";
     NSString *message = @"当前设备尚未授权";
 
@@ -184,11 +207,6 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     } else if (response.banned) {
         title = @"授权已封禁";
         message = response.reason.length > 0 ? response.reason : @"当前设备已被封禁";
-    } else if (response.expired) {
-        title = @"授权已过期";
-        message = response.expireDate.length > 0
-            ? [NSString stringWithFormat:@"授权已于 %@ 过期", response.expireDate]
-            : @"当前卡密已过期";
     }
 
     __weak typeof(self) weakSelf = self;
@@ -202,6 +220,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 
 - (void)showInput {
     [self clearPersistedAuthorization];
+    [self cancelExpiryCheck];
     AuthConfigResponse *config = self.config;
     __weak typeof(self) weakSelf = self;
     [AuthAlert shared].onVerify = ^(NSString *cardKey) {
@@ -266,6 +285,98 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     [defaults synchronize];
 }
 
+- (void)scheduleExpiryCheckForTimestamp:(NSInteger)expireTime {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf scheduleExpiryCheckForTimestamp:expireTime];
+        });
+        return;
+    }
+
+    [self cancelExpiryCheck];
+    self.authorizationExpireTime = expireTime;
+    [self scheduleNextExpiryCheck];
+}
+
+- (void)scheduleNextExpiryCheck {
+    if (self.terminatingForExpiry || self.authorizationExpireTime <= 0) {
+        return;
+    }
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSTimeInterval remaining = (NSTimeInterval)self.authorizationExpireTime - now;
+    if (remaining <= 0) {
+        [self terminateForExpiry];
+        return;
+    }
+
+    // 长有效期分段检查，避免设备时间被调整后仍长时间放行。
+    NSTimeInterval delay = MIN(remaining, 3600.0);
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t workItem = dispatch_block_create(0, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.terminatingForExpiry) return;
+        strongSelf.expiryWorkItem = nil;
+        [strongSelf scheduleNextExpiryCheck];
+    });
+    self.expiryWorkItem = workItem;
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+        dispatch_get_main_queue(),
+        workItem
+    );
+}
+
+- (void)cancelExpiryCheck {
+    if (self.expiryWorkItem) {
+        dispatch_block_cancel(self.expiryWorkItem);
+        self.expiryWorkItem = nil;
+    }
+    self.authorizationExpireTime = 0;
+}
+
+- (void)terminateForExpiry {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf terminateForExpiry];
+        });
+        return;
+    }
+    if (self.terminatingForExpiry) return;
+
+    self.terminatingForExpiry = YES;
+    self.authGeneration += 1;
+    self.verifyGeneration += 1;
+    [self cancelVerifyTimeout];
+    [self stopHeartbeat];
+    [self cancelExpiryCheck];
+    [self clearPersistedAuthorization];
+
+    __weak typeof(self) weakSelf = self;
+    [[AuthAlert shared] showBlockingMessageWithTitle:@"会员已到期"
+                                             message:@"会员已到期，应用将退出"
+                                         buttonTitle:@"退出"
+                                              action:^{
+        [weakSelf exitForExpiry];
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf exitForExpiry];
+    });
+}
+
+- (void)exitForExpiry {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            exit(0);
+        });
+        return;
+    }
+    exit(0);
+}
+
 - (void)verify:(NSString *)cardKey {
     if (![NSThread isMainThread]) {
         __weak typeof(self) weakSelf = self;
@@ -315,7 +426,13 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
             [[AuthAlert shared] showInputError:@"服务器没有返回验证结果"];
             return;
         }
+        NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        if (response.expired || (response.expireTime > 0 && response.expireTime <= now)) {
+            [strongSelf terminateForExpiry];
+            return;
+        }
         if (response.success) {
+            [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
             [strongSelf showFirstVerificationSuccess:response.expireDate];
             return;
         }
@@ -393,10 +510,18 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
             }];
             return;
         }
-        if (response.authorized) return;
+        NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        if (response.expired || (response.expireTime > 0 && response.expireTime <= now)) {
+            [strongSelf terminateForExpiry];
+            return;
+        }
+        if (response.authorized) {
+            [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
+            return;
+        }
 
         [strongSelf stopHeartbeat];
-        if (response.frozen || response.banned || response.expired) {
+        if (response.frozen || response.banned) {
             [strongSelf showStatusForResponse:response];
         } else {
             [strongSelf showInput];
