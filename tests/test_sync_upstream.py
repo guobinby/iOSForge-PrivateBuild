@@ -90,6 +90,25 @@ class SyncUpstreamTests(unittest.TestCase):
                 base_contents={path: base},
             )
 
+    def test_plan_keeps_local_edit_when_upstream_file_is_unchanged(self) -> None:
+        path = ".github/workflows/build.yml"
+        base = b"value: base\n"
+        ours = b"value: local customization\n"
+        installed = self.manifest({path: sync_upstream.digest(base)})
+        release = self.manifest({path: sync_upstream.digest(base)})
+
+        changes, manifest = sync_upstream.plan(
+            installed,
+            release,
+            {path: ours},
+            {path: base},
+            workflows=True,
+            base_contents={path: base},
+        )
+
+        self.assertEqual(changes, {})
+        self.assertEqual(manifest["files"][path], sync_upstream.digest(base))
+
     def test_manifest_rejects_invalid_upstream_commit(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "invalid upstream commit"):
             sync_upstream.validate(

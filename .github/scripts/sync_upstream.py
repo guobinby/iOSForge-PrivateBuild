@@ -111,6 +111,9 @@ def plan(
         if data is None or new is None or path not in incoming or base is None:
             conflicts.append(path)
             continue
+        if digest(base) == new:
+            # Upstream did not change this file; keep the local customization.
+            continue
         merged = merge_text(path, base, data, incoming[path])
         if merged != data:
             changes[path] = merged
