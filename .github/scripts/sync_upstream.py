@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -37,6 +39,9 @@ def digest(data: bytes) -> str:
 def validate(manifest: dict) -> dict[str, str]:
     if not isinstance(manifest, dict) or manifest.get("version") != 1 or manifest.get("upstream") != UPSTREAM:
         raise RuntimeError("Missing or invalid iOSForge release baseline. Import the latest clean starter once.")
+    upstream_commit = manifest.get("upstream_commit", "")
+    if upstream_commit and (not isinstance(upstream_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", upstream_commit)):
+        raise RuntimeError("Release baseline has an invalid upstream commit.")
     files = manifest.get("files")
     if not isinstance(files, dict) or not files:
         raise RuntimeError("Release baseline has no tool files.")
@@ -53,8 +58,33 @@ def managed_files(manifest: dict) -> dict[str, str]:
     files.update(documentation)
     return files
 
-def plan(installed: dict, upstream: dict, current: dict[str, bytes], incoming: dict[str, bytes], workflows: bool):
+def merge_text(path: str, base: bytes, ours: bytes, theirs: bytes) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="iosforge-sync-") as directory:
+        root = Path(directory)
+        ours_path, base_path, theirs_path = root / "ours", root / "base", root / "theirs"
+        ours_path.write_bytes(ours)
+        base_path.write_bytes(base)
+        theirs_path.write_bytes(theirs)
+        result = subprocess.run(
+            ["git", "merge-file", "-p", "--diff3", str(ours_path), str(base_path), str(theirs_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    if result.returncode != 0:
+        raise RuntimeError("Upstream update conflicts with local edits: " + path)
+    return result.stdout
+
+def plan(
+    installed: dict,
+    upstream: dict,
+    current: dict[str, bytes],
+    incoming: dict[str, bytes],
+    workflows: bool,
+    base_contents: dict[str, bytes] | None = None,
+):
     baseline, latest = managed_files(installed), managed_files(upstream)
+    base_contents = base_contents or {}
     profile = installed.get("profile", "full")
     if profile not in {"full", "build-only"}:
         raise RuntimeError("Unknown installation profile.")
@@ -69,15 +99,21 @@ def plan(installed: dict, upstream: dict, current: dict[str, bytes], incoming: d
         actual = digest(data) if data is not None else None
         if new == actual:
             continue
-        if actual != old:
+        if actual == old:
+            if new is not None:
+                if path not in incoming or digest(incoming[path]) != new:
+                    raise RuntimeError("Upstream file checksum mismatch: " + path)
+                changes[path] = incoming[path]
+            elif actual is not None:
+                changes[path] = None
+            continue
+        base = base_contents.get(path)
+        if data is None or new is None or path not in incoming or base is None:
             conflicts.append(path)
             continue
-        if new is not None:
-            if path not in incoming or digest(incoming[path]) != new:
-                raise RuntimeError("Upstream file checksum mismatch: " + path)
-            changes[path] = incoming[path]
-        elif actual is not None:
-            changes[path] = None
+        merged = merge_text(path, base, data, incoming[path])
+        if merged != data:
+            changes[path] = merged
     if conflicts:
         raise RuntimeError("Local tool edits were preserved; no update was applied. Resolve these files first: " + ", ".join(conflicts))
     if not workflows and any(path.startswith(".github/workflows/") for path in changes):
@@ -157,8 +193,28 @@ def synchronize(target: Api, upstream: Api, branch: str, workflows: bool) -> boo
                 and (p not in current or digest(current[p]) != latest[p])}
     # Files already at the upstream version don't need to be downloaded twice.
     incoming.update({p:current[p] for p in wanted if p in latest and p in current and digest(current[p]) == latest[p]})
-    changes, manifest = plan(installed, release, current, incoming, workflows)
-    if not changes and old == managed_files(manifest):
+    actual = {p:digest(data) for p, data in current.items()}
+    merge_candidates = {
+        p for p in wanted
+        if p in actual and p in latest
+        and actual[p] != old.get(p) and actual[p] != latest[p]
+    }
+    base_contents = {}
+    installed_commit = installed.get("upstream_commit", "")
+    if merge_candidates and installed_commit:
+        _, baseline_remote = upstream.tree(installed_commit)
+        base_contents = {
+            p:upstream.blob(baseline_remote[p])
+            for p in merge_candidates if p in baseline_remote
+        }
+    changes, manifest = plan(
+        installed, release, current, incoming, workflows, base_contents
+    )
+    if (
+        not changes
+        and old == managed_files(manifest)
+        and installed.get("upstream_commit") == upstream_head
+    ):
         print("Tool code is already current. User projects and settings were not touched.")
         return False
     manifest["upstream_commit"] = upstream_head

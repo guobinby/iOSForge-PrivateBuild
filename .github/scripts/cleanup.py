@@ -8,9 +8,10 @@ import base64
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -38,6 +39,7 @@ DEFAULT_CONFIG = {
 NOTIFICATION_ISSUE_TITLE = "iOSForge 构建通知"
 NOTIFICATION_MARKER = "<!-- iosforge-notifications:v2 -->"
 NOTIFICATION_RUN = re.compile(r"^<!--\s*iosforge-run:(\d+)\s*-->", re.MULTILINE)
+NOTIFICATION_ATTEMPT = re.compile(r"^<!--\s*iosforge-attempt:(\d+)\s*-->", re.MULTILINE)
 
 
 def notification_hub_body() -> str:
@@ -56,6 +58,12 @@ class ApiError(RuntimeError):
     def __init__(self, status: int, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+def issues_unavailable(error: ApiError) -> bool:
+    return error.status in {404, 410} or (
+        error.status == 403 and "rate limit" not in str(error).lower()
+    )
 
 
 def required_env(name: str) -> str:
@@ -91,7 +99,7 @@ def daily_cleanup_log(api: GitHubApi, branch: str, now: datetime) -> tuple[dict,
 
 
 def save_cleanup_log(api: GitHubApi, branch: str, value: dict) -> None:
-    save_json(api, branch, LOG_PATH, value, "Update iOSForge daily cleanup log [skip ci]")
+    save_json(api, branch, LOG_PATH, value, "Update iOSForge daily cleanup log [skip ci]", preserve_build_results=True)
 
 
 def set_cleanup_workflow_enabled(api: GitHubApi, enabled: bool) -> None:
@@ -126,14 +134,35 @@ def activate_cleanup(api: GitHubApi, branch: str) -> None:
     print("Automatic cleanup timer enabled for the registered build.")
 
 
+def cleanup_branches(api: GitHubApi):
+    page = 1
+    while True:
+        branches = api.request("GET", f"/branches?per_page=100&page={page}")
+        if not isinstance(branches, list):
+            raise RuntimeError("Unable to list repository branches for cleanup.")
+        yield from (item["name"] for item in branches if isinstance(item, dict) and item.get("name"))
+        if len(branches) < 100:
+            return
+        page += 1
+
+
+def branch_has_cleanup_work(api: GitHubApi, branch: str) -> bool:
+    config, _ = load_json(api, branch, CONFIG_PATH)
+    return validated_config(config)["enabled"] and bool(list_manifests(api, branch))
+
+
 def stop_cleanup_if_idle(api: GitHubApi, branch: str) -> bool:
     # Registration and activation are separate requests. Recheck after disabling
     # so a build that activated just before this request cannot be stranded.
-    if list_manifests(api, branch):
+    def busy() -> bool:
+        return branch_has_cleanup_work(api, branch) or any(
+            branch_has_cleanup_work(api, other) for other in cleanup_branches(api) if other != branch
+        )
+
+    if busy():
         return False
     set_cleanup_workflow_enabled(api, False)
-    config, _ = load_json(api, branch, CONFIG_PATH)
-    if validated_config(config)["enabled"] and list_manifests(api, branch):
+    if busy():
         set_cleanup_workflow_enabled(api, True)
         return False
     return True
@@ -286,10 +315,17 @@ def load_json(api: GitHubApi, branch: str, path: str) -> tuple[dict | None, str]
     return decode_json_file(item), str(item.get("sha", ""))
 
 
-def save_json(api: GitHubApi, branch: str, path: str, value: dict, message: str) -> None:
-    content = base64.b64encode((json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode("ascii")
+def save_json(api: GitHubApi, branch: str, path: str, value: dict, message: str, *, preserve_build_results: bool = False) -> None:
     for attempt in range(1, MAX_REF_ATTEMPTS + 1):
-        _, sha = load_json(api, branch, path)
+        current, sha = load_json(api, branch, path)
+        payload_value = value
+        if preserve_build_results:
+            # Routine audit writes may hold an older snapshot than a manual
+            # deletion. Use the saved results from the same version as the SHA.
+            payload_value = {key: field for key, field in value.items() if key != "build_results"}
+            if current and current.get("date") == value.get("date") and "build_results" in current:
+                payload_value["build_results"] = current["build_results"]
+        content = base64.b64encode((json.dumps(payload_value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")).decode("ascii")
         payload = {"message": message, "content": content, "branch": branch}
         if sha:
             payload["sha"] = sha
@@ -303,13 +339,30 @@ def save_json(api: GitHubApi, branch: str, path: str, value: dict, message: str)
     raise RuntimeError("Unable to save cleanup metadata after repeated concurrent changes.")
 
 
-def source_snapshot(api: GitHubApi, branch: str, source_path: str) -> dict | None:
+def commit_source_tree(api: GitHubApi, root: str, source_path: str) -> dict | None:
+    item = {"sha": root, "type": "tree"}
+    for part in PurePosixPath(source_path).parts:
+        data = api.request("GET", f"/git/trees/{item['sha']}")
+        if not isinstance(data, dict) or data.get("truncated") or not isinstance(data.get("tree"), list):
+            raise RuntimeError("Unable to verify the source tree from the build commit.")
+        item = next((entry for entry in data["tree"] if isinstance(entry, dict)
+                     and entry.get("path") == part and entry.get("type") == "tree" and entry.get("sha")), None)
+        if item is None:
+            return None
+    return item
+
+
+def source_snapshot(api: GitHubApi, branch: str, source_path: str, *, commit_sha: str = "") -> dict | None:
     if not source_path:
         return None
     # Contents directory listings are capped; source ownership needs only the
     # immutable project tree SHA, not a listing of all 100,000 source files.
-    _, _, entries = branch_tree(api, branch)
-    item = entries.get(source_path)
+    if commit_sha:
+        commit = api.request("GET", f"/git/commits/{commit_sha}")
+        item = commit_source_tree(api, commit["tree"]["sha"], source_path)
+    else:
+        _, _, entries = branch_tree(api, branch)
+        item = entries.get(source_path)
     if not item or item.get("type") != "tree" or not item.get("sha"):
         return None
     return {"path": source_path, "sha": item["sha"]}
@@ -319,6 +372,8 @@ def record_build(api: GitHubApi, branch: str, run_id: str) -> None:
     if not run_id.isdecimal():
         raise RuntimeError("IOSFORGE_RUN_ID must be numeric.")
     source_path = safe_source_path(os.environ.get("IOSFORGE_SOURCE_DIRECTORY", ""))
+    head_sha = required_env("GITHUB_SHA")
+    path = f"{MANIFEST_DIRECTORY}/{run_id}.json"
     manifest = {
         "version": 1,
         "run_id": int(run_id),
@@ -328,13 +383,25 @@ def record_build(api: GitHubApi, branch: str, run_id: str) -> None:
         "build_type": os.environ.get("IOSFORGE_BUILD_TYPE", "auto").strip() or "auto",
         "notify_via_github": os.environ.get("IOSFORGE_NOTIFY_VIA_GITHUB", "true").strip().lower() not in {"0", "false", "no", "off"},
         "created_at": iso_time(),
-        "source": source_snapshot(api, branch, source_path),
+        "source": source_snapshot(api, branch, source_path, commit_sha=head_sha),
+        "source_head_sha": head_sha,
         "outputs": [],
     }
+    # Re-running only some jobs can leave successful files from the original
+    # run in Download. Keep tracking them even when the registration job runs again.
+    previous, _ = load_json(api, branch, path)
+    if (previous and previous.get("run_id") == manifest["run_id"]
+            and isinstance(previous.get("repository"), str)
+            and previous["repository"].casefold() == manifest["repository"].casefold()
+            and previous.get("branch") == branch
+            and previous.get("request_id", "") == manifest["request_id"]
+            and previous.get("source_head_sha", head_sha) == head_sha
+            and isinstance(previous.get("outputs"), list)):
+        manifest["outputs"] = previous["outputs"]
     save_json(
         api,
         branch,
-        f"{MANIFEST_DIRECTORY}/{run_id}.json",
+        path,
         manifest,
         f"Record iOSForge cleanup metadata for run {run_id} [skip ci]",
     )
@@ -519,8 +586,6 @@ def notification_issue(api: GitHubApi, title: str, first_body: str, owner: str =
         number = match.get("number")
         if not isinstance(number, int):
             raise RuntimeError("The iOSForge notification issue is invalid.")
-        if match.get("state") != "open":
-            api.request("PATCH", f"/issues/{number}", {"state": "open", "title": title, **({"assignees": [owner]} if owner else {})})
         return number, False
     created = api.request(
         "POST",
@@ -537,12 +602,18 @@ def notification_issue(api: GitHubApi, title: str, first_body: str, owner: str =
     return number, True
 
 
-def notified_run_ids(api: GitHubApi, issue_number: int) -> set[int]:
-    notified: set[int] = set()
-    pattern = re.compile(r"<!--\s*iosforge-run:(\d+)\s*-->")
+def notified_attempts(api: GitHubApi, issue_number: int) -> set[tuple[int, int]]:
+    notified: set[tuple[int, int]] = set()
+
+    def record(body: str) -> None:
+        match = NOTIFICATION_RUN.search(body)
+        if match:
+            attempt = NOTIFICATION_ATTEMPT.search(body)
+            notified.add((int(match[1]), int(attempt[1]) if attempt else 1))
+
     issue = api.request("GET", f"/issues/{issue_number}")
     if own_notification_issue(issue):
-        notified.update(int(value) for value in pattern.findall(str(issue.get("body", ""))))
+        record(str(issue.get("body", "")))
     for page in range(1, 101):
         comments = api.request("GET", f"/issues/{issue_number}/comments?per_page=100&page={page}")
         if not isinstance(comments, list):
@@ -550,10 +621,7 @@ def notified_run_ids(api: GitHubApi, issue_number: int) -> set[int]:
         for comment in comments:
             if not isinstance(comment, dict) or comment.get("user", {}).get("login") != "github-actions[bot]":
                 continue
-            body = str(comment.get("body", "")) if isinstance(comment, dict) else ""
-            match = pattern.search(body)
-            if match:
-                notified.add(int(match.group(1)))
+            record(str(comment.get("body", "")))
         if len(comments) < 100:
             break
     return notified
@@ -589,7 +657,7 @@ def notify_builds(
         if isinstance(run.get("id"), int)
         and run.get("id") in manifests
         and manifests[run["id"]].get("notify_via_github", True) is True
-        and not manifests[run["id"]].get("cleanup_pending")
+        and not cleanup_checkpoint_matches(manifests[run["id"]], run)
         and run.get("status") == "completed"
         and run.get("path") == ".github/workflows/build.yml"
     ]
@@ -599,15 +667,13 @@ def notify_builds(
     first = min(candidates, key=lambda item: item["id"])
     first_body = build_notification_body(owner, config, first, manifests[first["id"]])
     issue_number, created = notification_issue(api, build_notification_title(first, manifests[first["id"]]), first_body, owner)
-    notified = notified_run_ids(api, issue_number)
+    notified = notified_attempts(api, issue_number)
     if created:
-        notified.add(first["id"])
+        notified.add((first["id"], first.get("run_attempt") or 1))
     sent = int(created)
     for run in sorted(candidates, key=lambda item: item["id"]):
         run_id = run.get("id")
-        if (
-            run_id in notified
-        ):
+        if (run_id, run.get("run_attempt") or 1) in notified:
             continue
         body = build_notification_body(owner, config, run, manifests[run_id])
         # GitHub derives the email subject from the Issue title, not the body.
@@ -622,6 +688,48 @@ def notify_builds(
         api.request("POST", f"/issues/{issue_number}/comments", {"body": body})
         sent += 1
     return sent
+
+
+def cleanup_checkpoint_matches(manifest: dict, run: dict) -> bool:
+    checkpoint = manifest.get("cleanup_pending")
+    if not isinstance(checkpoint, dict):
+        return False
+    receipt = checkpoint.get("result")
+    return isinstance(receipt, dict) and receipt.get("run_attempt", 1) == (run.get("run_attempt") or 1)
+
+
+def diagnostic_jobs(manifest: dict, run: dict) -> list[dict]:
+    value = manifest.get("diagnostics")
+    if (not isinstance(value, dict) or value.get("version") != 1
+            or value.get("attempt") != run.get("run_attempt", 1)
+            or value.get("head_sha") != run.get("head_sha")):
+        return []
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from iosforge.diagnostics import clean
+    jobs = []
+    for job in value.get("jobs", [])[:3]:
+        if not isinstance(job, dict) or type(job.get("id")) is not int:
+            continue
+        text = clean(str(job.get("text", "")))
+        if len(text) > 6000:
+            text = text[:4000] + "\n[…摘要已截断…]\n" + text[-2000:]
+        jobs.append({"id": job["id"], "name": clean(str(job.get("name", "")))[:200],
+                     "status": "completed", "conclusion": job.get("conclusion", "failure"),
+                     "steps": job.get("steps", [])[:20], "text": text,
+                     "notice": clean(str(job.get("notice", "")))[:500]})
+    return jobs
+
+
+def build_result_receipt(repository: str, run: dict, manifest: dict) -> dict:
+    return {"repository": repository, "id": run["id"], "run_number": run.get("run_number"),
+            "name": run.get("name", "GitHub Actions"), "display_title": run.get("display_title", ""),
+            "path": ".github/workflows/build.yml", "event": "workflow_dispatch",
+            "head_branch": manifest["branch"], "head_sha": run.get("head_sha"),
+            "status": "completed", "conclusion": run.get("conclusion", "unknown"),
+            "run_attempt": run.get("run_attempt", 1), "request_id": manifest.get("request_id", ""),
+            "build_type": manifest.get("build_type", "auto"),
+            "created_at": run.get("created_at"), "completed_at": run.get("completed_at") or run.get("updated_at"),
+            "archived": True, "diagnostic_jobs": diagnostic_jobs(manifest, run)}
 
 
 def build_notification_body(owner: str, config: dict, run: dict, manifest: dict) -> str:
@@ -642,9 +750,19 @@ def build_notification_body(owner: str, config: dict, run: dict, manifest: dict)
         heading = f"❌ {build_notification_title(run, manifest)}"
         result = f"状态：`{conclusion}`"
         cleanup_copy = "失败／取消任务会在本次通知后立即自动清理。" if config["delete_failed_runs"] else "失败任务自动清理当前已关闭。"
+    details = []
+    if conclusion != "success":
+        for job in diagnostic_jobs(manifest, run):
+            text = job["text"] or job["notice"]
+            if text:
+                fence = "`" * max(3, max((len(value) + 1 for value in re.findall(r"`+", text)), default=3))
+                details.extend(["", f"#### 实际报错 · {job['name']}", fence + "text", text, fence])
+        if not details:
+            details = ["", "本次暂未取得报错正文，请在清理前查看工作台或任务原始日志。"]
     return "\n".join(
         [
             f"<!-- iosforge-run:{run_id} -->",
+            f"<!-- iosforge-attempt:{run.get('run_attempt') or 1} -->",
             f"@{owner}",
             "",
             f"### {heading}",
@@ -655,7 +773,7 @@ def build_notification_body(owner: str, config: dict, run: dict, manifest: dict)
             f"- 完成时间（北京时间）：`{cleanup_local_time(completed).strftime('%Y-%m-%d %H:%M:%S') if (completed := parse_time(run.get('completed_at') or run.get('updated_at'))) else '时间未提供'}`",
             "",
             cleanup_copy,
-        ]
+        ] + details
     )
 
 
@@ -686,7 +804,8 @@ def prune_build_notifications(api: GitHubApi, branch: str, run_ids: set[int] | N
         try:
             batch = api.request("GET", f"/issues?state=all&per_page=100&page={page}")
         except ApiError as error:
-            if error.status in {404, 410}:
+            if issues_unavailable(error):
+                print(f"GitHub Issues unavailable (HTTP {error.status}); notification cleanup skipped.", file=sys.stderr)
                 return 0
             raise
         if not isinstance(batch, list):
@@ -809,6 +928,7 @@ def cleanup_tree(
     cleanup_run_id: int = 0,
     deleted_run_ids: list[int] | None = None,
     deleted_run_numbers: dict[int, int] | None = None,
+    completed_runs: dict[int, dict] | None = None,
 ) -> tuple[int, list[str]]:
     head, tree_sha, current = branch_tree(api, branch)
     # Protect ownership recorded by newly started builds using the same immutable
@@ -819,9 +939,9 @@ def cleanup_tree(
         return 0, []
     protected = [manifest for run_id, manifest in manifests.items() if run_id not in expired_ids]
     protected_sources = {
-        source.get("path")
+        safe_source_path(source["path"])
         for manifest in protected
-        if isinstance((source := manifest.get("source")), dict) and source.get("path")
+        if isinstance((source := manifest.get("source")), dict) and isinstance(source.get("path"), str)
     }
     protected_outputs = {
         (output.get("path"), output.get("sha"))
@@ -833,10 +953,24 @@ def cleanup_tree(
     removed_data: list[str] = []
     for manifest in candidates:
         source = manifest.get("source")
-        if isinstance(source, dict):
-            path, sha = source.get("path"), source.get("sha")
-            item = current.get(path) if isinstance(path, str) else None
-            if path and path not in protected_sources and item and item.get("type") == "tree" and item.get("sha") == sha:
+        if isinstance(source, dict) and isinstance(source.get("path"), str):
+            path, sha = safe_source_path(source["path"]), source.get("sha")
+            overlaps = any(path == protected_path or path.startswith(protected_path + "/")
+                           or protected_path.startswith(path + "/")
+                           for protected_path in protected_sources if protected_path)
+            # Old manifests read the mutable branch tip, so revalidate against
+            # the Actions commit before deleting any legacy source.
+            run = (completed_runs or {}).get(manifest["run_id"], {})
+            receipt = (manifest.get("cleanup_pending") or {}).get("result") or {}
+            built_head = manifest.get("source_head_sha") or run.get("head_sha") or receipt.get("head_sha")
+            trusted = bool(built_head) and (
+                manifest.get("source_head_sha") == built_head
+                or source_snapshot(api, branch, path, commit_sha=built_head) == {"path": path, "sha": sha}
+            )
+            item = current.get(path)
+            if not item and path.count("/") > 1 and not overlaps and trusted:
+                item = commit_source_tree(api, tree_sha, path)
+            if path and trusted and not overlaps and item and item.get("type") == "tree" and item.get("sha") == sha:
                 deletions[path] = {"path": path, "mode": "040000", "type": "tree", "sha": None}
                 removed_data.append(path)
         for output in manifest.get("outputs", []):
@@ -844,13 +978,20 @@ def cleanup_tree(
                 continue
             path, sha = output.get("path"), output.get("sha")
             item = current.get(path) if isinstance(path, str) else None
-            if path and (path, sha) not in protected_outputs and item and item.get("type") == "blob" and item.get("sha") == sha:
+            if (isinstance(path, str) and re.fullmatch(r"sources/Download/[^/]+\.(?:ipa|deb|dylib)", path, re.IGNORECASE)
+                    and (path, sha) not in protected_outputs and item and item.get("type") == "blob" and item.get("sha") == sha):
                 deletions[path] = {"path": path, "mode": "100644", "type": "blob", "sha": None}
                 removed_data.append(path)
         manifest_path = manifest.get("_path")
         if isinstance(manifest_path, str) and current.get(manifest_path, {}).get("type") == "blob":
             deletions[manifest_path] = {"path": manifest_path, "mode": "100644", "type": "blob", "sha": None}
-    data_deletions = len(set(removed_data))
+    removed_data = sorted(set(removed_data))
+    removed_sources = {path for path in removed_data if deletions[path]["type"] == "tree"}
+    for path in removed_sources:
+        if any(parent.as_posix() in removed_sources for parent in PurePosixPath(path).parents):
+            del deletions[path]
+            removed_data.remove(path)
+    data_deletions = len(removed_data)
     if cleanup_log is not None and (deletions or deleted_run_ids):
         log_now = utc_now()
         cleanup_log, _ = daily_cleanup_log(api, head, log_now)
@@ -858,6 +999,20 @@ def cleanup_tree(
                            deleted_run_ids or [], data_deletions, removed_data)
         if deleted_run_numbers:
             cleanup_log["entries"][-1]["deleted_run_numbers"] = {str(key): value for key, value in deleted_run_numbers.items()}
+        results = {item["id"]: item for item in cleanup_log.get("build_results", []) if isinstance(item, dict) and type(item.get("id")) is int}
+        for manifest in candidates:
+            run_id = manifest["run_id"]
+            pending = manifest.get("cleanup_pending")
+            receipt = pending.get("result") if isinstance(pending, dict) else None
+            if (isinstance(receipt, dict) and receipt.get("id") == run_id
+                    and receipt.get("repository") == api.repository and receipt.get("head_branch") == branch):
+                results[run_id] = receipt
+            else:
+                # An older checkpoint may have been written before it stored receipts.
+                run = (completed_runs or {}).get(run_id)
+                if run and run.get("status") == "completed":
+                    results[run_id] = build_result_receipt(api.repository, run, manifest)
+        cleanup_log["build_results"] = sorted(results.values(), key=lambda item: item.get("completed_at") or "")[-20:]
         # The deletion details and manifest removal commit together. If the ref
         # update fails, the pending manifests remain available for the next run.
         deletions[LOG_PATH] = {"path": LOG_PATH, "mode": "100644", "type": "blob",
@@ -892,7 +1047,7 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
     if not config["enabled"]:
         if cleanup_log_changed:
             save_cleanup_log(api, branch, cleanup_log)
-        set_cleanup_workflow_enabled(api, False)
+        stop_cleanup_if_idle(api, branch)
         record_cleanup_check(api, branch, int(current_run_id), "disabled")
         print("Automatic cleanup is disabled.")
         return
@@ -910,16 +1065,22 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
               if stopped else "A new build was registered during the idle check. The cleanup timer remains active.")
         return
     runs = list_runs(api, branch)
-    notifications = notify_builds(api, repository, config, runs, manifests)
+    try:
+        notifications = notify_builds(api, repository, config, runs, manifests)
+    except ApiError as error:
+        if not issues_unavailable(error):
+            raise
+        notifications = 0
+        print(f"GitHub Issues notification unavailable (HTTP {error.status}); cleanup continues.", file=sys.stderr)
     expired_ids = expired_run_ids(runs, config, int(current_run_id), now) & set(manifests)
     # Remove orphaned manifests after the success retention window. This also
     # recovers from a run record that was manually deleted before its files.
-    known_ids = {run.get("id") for run in runs if isinstance(run.get("id"), int)}
+    runs_by_id = {run["id"]: run for run in runs if type(run.get("id")) is int}
     orphan_cutoff = now - timedelta(minutes=max(config["success_retention_minutes"], 60))
     for run_id, manifest in manifests.items():
-        if isinstance(manifest.get("cleanup_pending"), dict):
+        if run_id not in runs_by_id and isinstance(manifest.get("cleanup_pending"), dict):
             expired_ids.add(run_id)
-        elif run_id not in known_ids and (created := parse_time(manifest.get("created_at"))) and created <= orphan_cutoff:
+        elif run_id not in runs_by_id and (created := parse_time(manifest.get("created_at"))) and created <= orphan_cutoff:
             expired_ids.add(run_id)
     ready_ids: set[int] = set()
     deleted_run_ids: list[int] = []
@@ -927,19 +1088,39 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
     for run_id in sorted(expired_ids):
         try:
             manifest = manifests[run_id]
-            if not isinstance(manifest.get("cleanup_pending"), dict):
-                manifest["cleanup_pending"] = {"actions_record": run_id in known_ids}
+            run = runs_by_id.get(run_id)
+            def matches_snapshot(current: dict) -> bool:
+                return bool(run and current.get("id") == run_id and current.get("status") == "completed"
+                            and all(current.get(key) == run.get(key) for key in
+                                    ("path", "head_branch", "workflow_id", "head_sha", "run_attempt", "conclusion")))
+
+            endpoint = f"/actions/runs/{run_id}"
+            current = api.request("GET", endpoint, allow_404=True)
+            if current is not None and not matches_snapshot(current):
+                continue
+            stored = manifest.get("cleanup_pending")
+            pending = dict(stored) if isinstance(stored, dict) else {"actions_record": run is not None}
+            if run:
+                pending["result"] = build_result_receipt(repository, run, manifest)
+            if pending != stored:
+                # Keep the result before deleting Actions. A later tree write
+                # may fail and the next cleanup may only have this checkpoint.
+                manifest["cleanup_pending"] = pending
                 save_json(api, branch, manifest["_path"],
                           {key: value for key, value in manifest.items() if not key.startswith("_")},
                           f"Checkpoint cleanup for iOSForge run {run_id} [skip ci]")
-            if run_id in known_ids:
+            if current:
+                current = api.request("GET", endpoint, allow_404=True)
+                if current is not None and not matches_snapshot(current):
+                    continue
+            if current:
                 try:
-                    api.request("DELETE", f"/actions/runs/{run_id}")
+                    api.request("DELETE", endpoint)
                 except ApiError as error:
                     if error.status != 404:
                         raise
             ready_ids.add(run_id)
-            if manifest["cleanup_pending"].get("actions_record"):
+            if pending.get("actions_record"):
                 deleted_run_ids.append(run_id)
         except Exception as error:
             errors.append(f"Run {run_id}: {error}")
@@ -949,7 +1130,10 @@ def clean_registered(api: GitHubApi, repository: str, branch: str, current_run_i
                                          cleanup_log=cleanup_log,
                                          cleanup_run_id=int(current_run_id),
                                          deleted_run_ids=deleted_run_ids,
-                                         deleted_run_numbers={run["id"]: run["run_number"] for run in runs if run.get("id") in deleted_run_ids and type(run.get("run_number")) is int}) if ready_ids else (0, [])
+                                         deleted_run_numbers={run_id: receipt["run_number"] for run_id in deleted_run_ids
+                                                              if isinstance((receipt := manifests[run_id]["cleanup_pending"].get("result")), dict)
+                                                              and type(receipt.get("run_number")) is int},
+                                         completed_runs={run["id"]: run for run in runs if run.get("id") in ready_ids}) if ready_ids else (0, [])
     stopped = stop_cleanup_if_idle(api, branch)
     remaining = len(list_manifests(api, branch))
     if errors:
@@ -971,10 +1155,10 @@ def clean(api: GitHubApi, repository: str, branch: str, current_run_id: str) -> 
     try:
         clean_registered(api, repository, branch, current_run_id)
         # workflow_run often starts just before a short retention period expires.
-        # Do not return and force a one-minute rule to wait for the next cron.
+        # Let short rules such as five minutes finish without a delayed cron.
         # The overall wait is bounded; long retention still uses the timer.
         if os.environ.get("IOSFORGE_WAIT_FOR_RETENTION") == "true":
-            deadline = time.monotonic() + 125
+            deadline = time.monotonic() + 360
             for _ in range(3):
                 config_value, _ = load_json(api, branch, CONFIG_PATH)
                 config = validated_config(config_value)
@@ -1013,6 +1197,18 @@ def next_retention_delay(runs: list[dict], config: dict, manifests: dict, now: d
     return min(delays) if delays else None
 
 
+def scheduled_cleanup(api: GitHubApi, repository: str, default_branch: str, run_id: str) -> None:
+    errors = []
+    for branch in cleanup_branches(api):
+        try:
+            if branch == default_branch or branch_has_cleanup_work(api, branch):
+                clean(api, repository, branch, run_id)
+        except Exception as error:
+            errors.append(f"{branch}: {error}")
+    if errors:
+        raise RuntimeError("Scheduled cleanup will retry: " + "; ".join(errors))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["record", "activate", "clean"])
@@ -1025,6 +1221,8 @@ def main() -> int:
         record_build(api, branch, run_id)
     elif args.command == "activate":
         activate_cleanup(api, branch)
+    elif os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+        scheduled_cleanup(api, repository, branch, run_id)
     else:
         clean(api, repository, branch, run_id)
     return 0
