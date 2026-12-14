@@ -48,6 +48,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 - (void)scheduleNextExpiryCheck;
 - (void)cancelExpiryCheck;
 - (void)terminateForExpiry;
+- (void)recheckExpiryBeforeTerminating;
 - (void)exitForExpiry;
 - (void)startHeartbeat;
 - (void)stopHeartbeat;
@@ -318,7 +319,8 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf || strongSelf.terminatingForExpiry) return;
         strongSelf.expiryWorkItem = nil;
-        [strongSelf scheduleNextExpiryCheck];
+        // 本地时间已到点，但服务器可能已经续期；先复核，确认到期才退出。
+        [strongSelf recheckExpiryBeforeTerminating];
     });
     self.expiryWorkItem = workItem;
     dispatch_after(
@@ -334,6 +336,37 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
         self.expiryWorkItem = nil;
     }
     self.authorizationExpireTime = 0;
+}
+
+- (void)recheckExpiryBeforeTerminating {
+    NSUInteger generation = self.authGeneration;
+    __weak typeof(self) weakSelf = self;
+    [[AuthAPI shared] checkAuthStatus:[AuthRuntimeConfig serverURL]
+                               appKey:[AuthRuntimeConfig appKey]
+                             deviceID:self.deviceID ?: @""
+                           completion:^(AuthStatusResponse *response, NSString *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.authGeneration
+            || strongSelf.terminatingForExpiry) return;
+
+        NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        if (response && (response.expired
+                         || (response.expireTime > 0 && response.expireTime <= now))) {
+            [strongSelf terminateForExpiry];
+            return;
+        }
+        if (response && response.authorized) {
+            // 已续期：更新到期时间并继续正常使用。
+            [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
+            return;
+        }
+        // 网络失败或状态不明确时保留当前的验证/重试界面，不直接退出。
+        [strongSelf showBlockingErrorWithTitle:@"无法确认授权状态"
+                                        message:error.length > 0 ? error : @"网络异常，请检查网络后重试"
+                                          retry:^{
+            [weakSelf recheckExpiryBeforeTerminating];
+        }];
+    }];
 }
 
 - (void)terminateForExpiry {
@@ -357,9 +390,12 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     __weak typeof(self) weakSelf = self;
     [[AuthAlert shared] showBlockingMessageWithTitle:@"会员已到期"
                                              message:@"会员已到期，应用将退出"
-                                         buttonTitle:@"退出"
+                                         buttonTitle:@"已续期，重试"
                                               action:^{
-        [weakSelf exitForExpiry];
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.terminatingForExpiry = NO;
+        [strongSelf recheckExpiryBeforeTerminating];
     }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
