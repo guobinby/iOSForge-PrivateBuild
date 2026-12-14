@@ -29,6 +29,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 @property (nonatomic, assign) NSInteger authorizationExpireTime;
 @property (nonatomic, strong) dispatch_block_t expiryWorkItem;
 @property (nonatomic, copy) NSString *statusNotice;
+@property (nonatomic, assign) NSInteger lastCardExpireTime;
 
 - (void)startAuthOnMainThread;
 - (void)fetchConfigForGeneration:(NSUInteger)generation;
@@ -50,6 +51,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 - (void)cancelExpiryCheck;
 - (void)terminateForExpiry;
 - (void)recheckExpiryBeforeTerminating;
+- (void)enforceMemberStatusForGeneration:(NSUInteger)generation;
 - (void)exitForMemberExpiry;
 - (void)exitForExpiry;
 - (void)startHeartbeat;
@@ -174,14 +176,15 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
         }
 
         NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        strongSelf.lastCardExpireTime = response.expireTime;
         if (response.expired || (response.expireTime > 0 && response.expireTime <= now)) {
             [strongSelf terminateForExpiry];
             return;
         }
 
         if (response.authorized) {
-            [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
-            [strongSelf completeAuthorization];
+            // 卡密有效也可能是会员已到期：授权前强制复核会员套餐。
+            [strongSelf enforceMemberStatusForGeneration:generation];
             return;
         }
 
@@ -346,6 +349,9 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
             || strongSelf.terminatingForExpiry) return;
 
         NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        if (response) {
+            strongSelf.lastCardExpireTime = response.expireTime;
+        }
         BOOL cardUnavailable = !response || !response.authorized
             || response.expired
             || (response.expireTime > 0 && response.expireTime <= now);
@@ -418,6 +424,26 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     });
 }
 
+- (void)enforceMemberStatusForGeneration:(NSUInteger)generation {
+    __weak typeof(self) weakSelf = self;
+    [[AuthAPI shared] checkMemberStatus:[AuthRuntimeConfig serverURL]
+                                 appKey:[AuthRuntimeConfig appKey]
+                               deviceID:self.deviceID ?: @""
+                             completion:^(BOOL memberExpired, NSInteger expireTime, NSString *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.authGeneration
+            || strongSelf.terminatingForExpiry) return;
+
+        if (memberExpired) {
+            [strongSelf exitForMemberExpiry];
+            return;
+        }
+        // 会员有效（或无法确认时按卡密状态放行）：
+        [strongSelf scheduleExpiryCheckForTimestamp:strongSelf.lastCardExpireTime];
+        [strongSelf completeAuthorization];
+    }];
+}
+
 - (void)exitForExpiry {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -478,11 +504,13 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
             return;
         }
         NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        strongSelf.lastCardExpireTime = response.expireTime;
         if (response.expired || (response.expireTime > 0 && response.expireTime <= now)) {
             [strongSelf terminateForExpiry];
             return;
         }
         if (response.success) {
+            strongSelf.lastCardExpireTime = response.expireTime;
             [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
             [strongSelf showFirstVerificationSuccess:response.expireDate];
             return;
@@ -562,12 +590,14 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
             return;
         }
         NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
+        strongSelf.lastCardExpireTime = response.expireTime;
         if (response.expired || (response.expireTime > 0 && response.expireTime <= now)) {
             [strongSelf terminateForExpiry];
             return;
         }
         if (response.authorized) {
-            [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
+            // 会员到期时即使卡密有效也必须退出。
+            [strongSelf enforceMemberStatusForGeneration:generation];
             return;
         }
 
