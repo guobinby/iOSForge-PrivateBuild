@@ -302,4 +302,47 @@ static NSURL *AuthAPIURL(NSString *serverURL, NSString *path, NSArray<NSURLQuery
     [task resume];
 }
 
+- (void)checkMemberStatus:(NSString *)serverURL
+                   appKey:(NSString *)appKey
+                 deviceID:(NSString *)deviceID
+               completion:(AuthMemberStatusCallback)completion {
+    NSURL *url = AuthAPIURL(
+        serverURL,
+        @"/index.php/api/iosauth/memberStatus",
+        @[
+            [NSURLQueryItem queryItemWithName:@"app_key" value:appKey],
+            [NSURLQueryItem queryItemWithName:@"device_id" value:deviceID]
+        ]
+    );
+    if (!url) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(NO, 0, @"无效的服务器地址"); });
+        return;
+    }
+
+    NSURLSessionDataTask *task = [self.session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *urlResp, NSError *error) {
+        if (error || !data) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(NO, 0, error ? @"网络连接失败" : @"服务器无响应");
+            });
+            return;
+        }
+        NSError *jsonError;
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+        if (jsonError || ![json isKindOfClass:[NSDictionary class]]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(NO, 0, @"数据解析错误");
+            });
+            return;
+        }
+        NSDictionary *dataDict = json[@"data"];
+        BOOL memberExpired = [dataDict[@"member_expired"] boolValue];
+        NSInteger expireTime = [dataDict[@"expire_time"] integerValue];
+        NSLog(@"[AuthAPI] 会员状态: member_expired=%d", memberExpired);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(memberExpired, expireTime, nil);
+        });
+    }];
+    [task resume];
+}
+
 @end
