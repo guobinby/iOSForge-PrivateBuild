@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "run_id": 49316788841,
+  "repository": "guobinby/iOSForge-PrivateBuild",
+  "branch": "member-expiry-overlay-20261214",
+  "request_id": "member-expiry-20261214150408",
+  "build_type": "dylib",
+  "notify_via_github": true,
+  "created_at": "2026-12-14T15:04:20Z",
+  "source": null,
+  "source_head_sha": "f5185bf6b328325fd7f231c666424619d93d29b0",
+  "outputs": []
+}
