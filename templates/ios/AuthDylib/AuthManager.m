@@ -28,6 +28,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 @property (nonatomic, assign) BOOL terminatingForExpiry;
 @property (nonatomic, assign) NSInteger authorizationExpireTime;
 @property (nonatomic, strong) dispatch_block_t expiryWorkItem;
+@property (nonatomic, copy) NSString *statusNotice;
 
 - (void)startAuthOnMainThread;
 - (void)fetchConfigForGeneration:(NSUInteger)generation;
@@ -49,6 +50,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 - (void)cancelExpiryCheck;
 - (void)terminateForExpiry;
 - (void)recheckExpiryBeforeTerminating;
+- (void)exitForMemberExpiry;
 - (void)exitForExpiry;
 - (void)startHeartbeat;
 - (void)stopHeartbeat;
@@ -199,30 +201,24 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     }
     [self clearPersistedAuthorization];
     [self cancelExpiryCheck];
-    NSString *title = @"授权验证";
-    NSString *message = @"当前设备尚未授权";
-
-    if (response.frozen) {
-        title = @"授权已冻结";
-        message = response.reason.length > 0 ? response.reason : @"当前卡密已被冻结";
-    } else if (response.banned) {
-        title = @"授权已封禁";
-        message = response.reason.length > 0 ? response.reason : @"当前设备已被封禁";
-    }
-
-    __weak typeof(self) weakSelf = self;
-    [[AuthAlert shared] showBlockingMessageWithTitle:title
-                                             message:message
-                                         buttonTitle:@"重新验证"
-                                              action:^{
-        [weakSelf showInput];
-    }];
+    // 冻结、封禁、禁用、删除或未授权都直接回到卡密验证框；
+    // reason 通过 notice 显示在验证框内。
+    NSString *reason = [response.reason ?: @"" stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    self.statusNotice = reason;
+    [self showInput];
 }
 
 - (void)showInput {
     [self clearPersistedAuthorization];
     [self cancelExpiryCheck];
+    self.silentAuth = NO;
     AuthConfigResponse *config = self.config;
+    NSString *notice = config.notice ?: @"";
+    if (self.statusNotice.length > 0) {
+        notice = self.statusNotice;
+        self.statusNotice = nil;
+    }
     __weak typeof(self) weakSelf = self;
     [AuthAlert shared].onVerify = ^(NSString *cardKey) {
         [weakSelf verify:cardKey];
@@ -230,7 +226,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     [[AuthAlert shared] showInputWithTitle:config.popupTitle.length > 0 ? config.popupTitle : @"授权验证"
                                    message:config.popupContent ?: @""
                                placeholder:config.popupPlaceholder.length > 0 ? config.popupPlaceholder : @"请输入卡密"
-                                    notice:config.notice ?: @""];
+                                    notice:notice];
 }
 
 - (void)showBlockingErrorWithTitle:(NSString *)title
@@ -350,22 +346,16 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
             || strongSelf.terminatingForExpiry) return;
 
         NSInteger now = (NSInteger)[[NSDate date] timeIntervalSince1970];
-        if (response && (response.expired
-                         || (response.expireTime > 0 && response.expireTime <= now))) {
+        BOOL cardUnavailable = !response || !response.authorized
+            || response.expired
+            || (response.expireTime > 0 && response.expireTime <= now);
+        if (cardUnavailable) {
+            // 卡密到期不等于会员到期：由 terminateForExpiry 区分，会员到期才退出。
             [strongSelf terminateForExpiry];
             return;
         }
-        if (response && response.authorized) {
-            // 已续期：更新到期时间并继续正常使用。
-            [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
-            return;
-        }
-        // 网络失败或状态不明确时保留当前的验证/重试界面，不直接退出。
-        [strongSelf showBlockingErrorWithTitle:@"无法确认授权状态"
-                                        message:error.length > 0 ? error : @"网络异常，请检查网络后重试"
-                                          retry:^{
-            [weakSelf recheckExpiryBeforeTerminating];
-        }];
+        // 卡密仍有效（服务器可能已续期）：更新到期时间并继续正常使用。
+        [strongSelf scheduleExpiryCheckForTimestamp:response.expireTime];
     }];
 }
 
@@ -379,6 +369,31 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     }
     if (self.terminatingForExpiry) return;
 
+    // 卡密到期不等于会员到期：先查询会员套餐状态。
+    // 会员仍有效时只弹出卡密验证框；会员到期时才退出应用。
+    NSUInteger generation = self.authGeneration;
+    __weak typeof(self) weakSelf = self;
+    [[AuthAPI shared] checkMemberStatus:[AuthRuntimeConfig serverURL]
+                                 appKey:[AuthRuntimeConfig appKey]
+                               deviceID:self.deviceID ?: @""
+                             completion:^(BOOL memberExpired, NSInteger expireTime, NSString *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.authGeneration) return;
+        if (error.length > 0) {
+            // 不能确认会员状态时只回到验证框，避免误杀应用。
+            [strongSelf showInput];
+            return;
+        }
+        if (!memberExpired) {
+            [strongSelf showInput];
+            return;
+        }
+        [strongSelf exitForMemberExpiry];
+    }];
+}
+
+- (void)exitForMemberExpiry {
+    if (self.terminatingForExpiry) return;
     self.terminatingForExpiry = YES;
     self.authGeneration += 1;
     self.verifyGeneration += 1;
