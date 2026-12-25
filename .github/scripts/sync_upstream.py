@@ -40,6 +40,9 @@ def digest(data: bytes) -> str:
 def validate(manifest: dict) -> dict[str, str]:
     if not isinstance(manifest, dict) or manifest.get("version") != 1 or manifest.get("upstream") != UPSTREAM:
         raise RuntimeError("Missing or invalid iOSForge release baseline. Import the latest clean starter once.")
+    upstream_commit = manifest.get("upstream_commit", "")
+    if upstream_commit and (not isinstance(upstream_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", upstream_commit)):
+        raise RuntimeError("Release baseline has an invalid upstream commit.")
     files = manifest.get("files")
     if not isinstance(files, dict) or not files:
         raise RuntimeError("Release baseline has no tool files.")
