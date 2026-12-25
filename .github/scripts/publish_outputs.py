@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -36,19 +37,32 @@ def required_env(name: str) -> str:
 
 
 def collect_outputs(output_dir: Path) -> list[Path]:
-    files = sorted(path for path in output_dir.rglob("*") if path.is_file() and path.suffix.lower() in ALLOWED_SUFFIXES)
-    if not files:
-        raise RuntimeError("No .ipa, .deb or .dylib file was produced.")
+    # Never scan dist. It can contain older products, including the same type.
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        raise RuntimeError("Invalid build output directory.")
+    products = json.loads(required_env("IOSFORGE_OUTPUT_FILES"))
+    if not isinstance(products, list) or not products:
+        raise RuntimeError("Missing files for the current build.")
+    kind = os.environ.get("IOSFORGE_BUILD_TYPE", "auto")
+    allowed = ALLOWED_SUFFIXES if kind == "auto" else ALLOWED_SUFFIXES.intersection({"." + kind})
+    files: list[Path] = []
     names: set[str] = set()
-    for path in files:
-        if path.name in names:
-            raise RuntimeError(f"Duplicate output filename: {path.name}")
-        names.add(path.name)
+    for name in products:
+        if not isinstance(name, str) or any(ord(c) < 32 or c in "/\\" for c in name) or Path(name).suffix.lower() not in allowed:
+            raise RuntimeError("Unexpected output filename or build type.")
+        path = output_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"Missing or invalid build output: {name}")
+        key = unicodedata.normalize("NFC", name).casefold()
+        if key in names:
+            raise RuntimeError(f"Duplicate output filename: {name}")
+        names.add(key)
         size = path.stat().st_size
         if size <= 0:
             raise RuntimeError(f"Output file is empty: {path.name}")
         if size > MAX_FILE_SIZE:
             raise RuntimeError(f"{path.name} exceeds the 95 MiB repository limit. Reduce its size or use external storage.")
+        files.append(path)
     return files
 
 
@@ -133,25 +147,36 @@ def load_manifest(api: GitHubApi, branch: str, run_id: str, *, head: str) -> tup
 
 def publish(api: GitHubApi, branch: str, run_id: str, files: list[Path]) -> list[str]:
     destination = "sources/Download"
-    blobs = []
-    for path in files:
-        blob = api.request(
-            "POST",
-            "/git/blobs",
-            {"content": base64.b64encode(path.read_bytes()).decode("ascii"), "encoding": "base64"},
-        )
-        blobs.append((path.name, blob["sha"]))
-
+    blobs: list[tuple[str, str]] | None = None
     encoded_branch = quote(branch, safe="")
+    requires_manifest = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+
     for attempt in range(1, MAX_ATTEMPTS + 1):
         ref = api.request("GET", f"/git/ref/heads/{encoded_branch}")
         head = ref.get("object", {}).get("sha", "")
+        if not head:
+            raise RuntimeError("Unable to read the output branch head.")
+        loaded_manifest = load_manifest(api, branch, run_id, head=head)
+        if loaded_manifest is None and requires_manifest:
+            raise RuntimeError(f"Missing cleanup metadata for run {run_id}; outputs were not published.")
         commit = api.request("GET", f"/git/commits/{head}")
+        # Validate run ownership at the immutable head before transmitting large
+        # binaries. Blob objects can be reused across fast-forward retries, but
+        # cleanup metadata must be rechecked against each new head.
+        if blobs is None:
+            blobs = []
+            for path in files:
+                blob = api.request(
+                    "POST",
+                    "/git/blobs",
+                    {"content": base64.b64encode(path.read_bytes()).decode("ascii"), "encoding": "base64"},
+                )
+                blobs.append((path.name, blob["sha"]))
+
         entries = [
             {"path": f"{destination}/{name}", "mode": "100644", "type": "blob", "sha": sha}
             for name, sha in blobs
         ]
-        loaded_manifest = load_manifest(api, branch, run_id, head=head)
         if loaded_manifest:
             manifest_path, manifest = loaded_manifest
             manifest["status"] = "success"
@@ -164,8 +189,6 @@ def publish(api: GitHubApi, branch: str, run_id: str, files: list[Path]) -> list
                 "encoding": "utf-8",
             })
             entries.append({"path": manifest_path, "mode": "100644", "type": "blob", "sha": manifest_blob["sha"]})
-        elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-            raise RuntimeError(f"Missing cleanup metadata for run {run_id}; outputs were not published.")
         tree = api.request(
             "POST",
             "/git/trees",
@@ -198,7 +221,7 @@ def main() -> int:
     parser.add_argument("--output-dir", default="dist")
     args = parser.parse_args()
     repository_root = Path.cwd()
-    files = collect_outputs((repository_root / args.output_dir).resolve())
+    files = collect_outputs(repository_root / args.output_dir)
     repository = required_env("IOSFORGE_REPOSITORY")
     branch = required_env("IOSFORGE_BRANCH")
     run_id = required_env("IOSFORGE_RUN_ID")
