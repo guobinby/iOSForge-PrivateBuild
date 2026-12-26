@@ -138,6 +138,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
         }
 
         strongSelf.config = response;
+        [AuthAlert shared].buyURL = response.buyUrl ?: @"";
         strongSelf.heartbeatInterval = response.heartbeat > 0 ? response.heartbeat : 60;
         [strongSelf checkStatusForGeneration:generation];
     }];
@@ -226,6 +227,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     [AuthAlert shared].onVerify = ^(NSString *cardKey) {
         [weakSelf verify:cardKey];
     };
+    [AuthAlert shared].buyURL = config.buyUrl ?: @"";
     [[AuthAlert shared] showInputWithTitle:config.popupTitle.length > 0 ? config.popupTitle : @"授权验证"
                                    message:config.popupContent ?: @""
                                placeholder:config.popupPlaceholder.length > 0 ? config.popupPlaceholder : @"请输入卡密"
