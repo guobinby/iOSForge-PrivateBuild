@@ -143,8 +143,7 @@
     self.buyButton.layer.cornerRadius = 8.0;
     self.buyButton.layer.borderWidth = 1.0;
     self.buyButton.layer.borderColor = [UIColor systemBlueColor].CGColor;
-    self.buyButton.titleLabel.font = [UIFont systemFontOfSize:16.0]
-                                                      weight:UIFontWeightSemibold];
+    self.buyButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
     [self.buyButton setTitleColor:[UIColor systemBlueColor]
                            forState:UIControlStateNormal];
     [self.buyButton setTitleColor:[UIColor systemBlueColor]
