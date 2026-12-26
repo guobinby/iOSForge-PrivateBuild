@@ -147,6 +147,8 @@ static NSURL *AuthAPIURL(NSString *serverURL, NSString *path, NSArray<NSURLQuery
         resp.popupContent = dataDict[@"popup_content"] ?: @"";
         resp.popupPlaceholder = dataDict[@"popup_placeholder"] ?: @"请输入卡密";
         resp.notice = dataDict[@"notice"] ?: @"";
+        resp.buyUrl = [dataDict[@"buy_url"] isKindOfClass:[NSString class]]
+            ? dataDict[@"buy_url"] : @"";
         resp.heartbeat = [dataDict[@"heartbeat"] integerValue] ?: 60;
         
         NSLog(@"[AuthAPI] 配置获取成功");
