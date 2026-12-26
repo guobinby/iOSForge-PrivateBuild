@@ -9,5 +9,12 @@
   "created_at": "2026-12-26T13:48:06Z",
   "source": null,
   "source_head_sha": "dc949e5f05d75c6c59012f71396e46ad0ae4c91c",
-  "outputs": []
+  "outputs": [
+    {
+      "path": "sources/Download/AuthDylib.dylib",
+      "sha": "bc6eb5c582e1c674dbd590a391c105b48643e952"
+    }
+  ],
+  "status": "success",
+  "completed_at": "2026-12-26T13:49:08Z"
 }
