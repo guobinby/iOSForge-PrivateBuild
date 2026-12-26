@@ -46,6 +46,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 - (void)showFirstVerificationSuccess:(NSString *)expireDate;
 - (void)verify:(NSString *)cardKey;
 - (void)cancelVerifyTimeout;
+- (void)unbind:(NSString *)cardKey;
 - (void)scheduleExpiryCheckForTimestamp:(NSInteger)expireTime;
 - (void)scheduleNextExpiryCheck;
 - (void)cancelExpiryCheck;
@@ -139,6 +140,7 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
 
         strongSelf.config = response;
         [AuthAlert shared].buyURL = response.buyUrl ?: @"";
+        [AuthAlert shared].showUnbind = response.showUnbind;
         strongSelf.heartbeatInterval = response.heartbeat > 0 ? response.heartbeat : 60;
         [strongSelf checkStatusForGeneration:generation];
     }];
@@ -227,7 +229,11 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
     [AuthAlert shared].onVerify = ^(NSString *cardKey) {
         [weakSelf verify:cardKey];
     };
+    [AuthAlert shared].onUnbind = ^(NSString *cardKey) {
+        [weakSelf unbind:cardKey];
+    };
     [AuthAlert shared].buyURL = config.buyUrl ?: @"";
+    [AuthAlert shared].showUnbind = config.showUnbind;
     [[AuthAlert shared] showInputWithTitle:config.popupTitle.length > 0 ? config.popupTitle : @"授权验证"
                                    message:config.popupContent ?: @""
                                placeholder:config.popupPlaceholder.length > 0 ? config.popupPlaceholder : @"请输入卡密"
@@ -529,6 +535,61 @@ static NSString * const AuthCompletedDefaultsKey = @"com.yunque.auth.completed";
         dispatch_block_cancel(self.verifyTimeoutWorkItem);
         self.verifyTimeoutWorkItem = nil;
     }
+}
+
+- (void)unbind:(NSString *)cardKey {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf unbind:cardKey];
+        });
+        return;
+    }
+
+    NSString *trimmedCardKey = [cardKey ?: @"" stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmedCardKey.length == 0) {
+        [[AuthAlert shared] showInputError:@"请输入卡密"];
+        return;
+    }
+
+    NSUInteger generation = ++self.verifyGeneration;
+    [self cancelVerifyTimeout];
+    [[AuthAlert shared] setBusy:YES];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_block_t timeoutWorkItem = dispatch_block_create(0, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.verifyGeneration) return;
+        strongSelf.verifyGeneration += 1;
+        strongSelf.verifyTimeoutWorkItem = nil;
+        [[AuthAlert shared] showInputError:@"解绑请求超时，请检查网络后重试"];
+    });
+    self.verifyTimeoutWorkItem = timeoutWorkItem;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), timeoutWorkItem);
+
+    [[AuthAPI shared] unbindCard:[AuthRuntimeConfig serverURL]
+                           appKey:[AuthRuntimeConfig appKey]
+                         deviceID:self.deviceID ?: @""
+                          cardKey:trimmedCardKey
+                       completion:^(BOOL success, NSString *message) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.verifyGeneration) return;
+        [strongSelf cancelVerifyTimeout];
+
+        if (!success) {
+            [[AuthAlert shared] showInputError:message.length > 0 ? message : @"解绑失败，请重试"];
+            return;
+        }
+
+        // 解绑成功：当前设备不再保持授权，回到卡密输入状态并提示。
+        [strongSelf stopHeartbeat];
+        [strongSelf cancelExpiryCheck];
+        [strongSelf clearPersistedAuthorization];
+        [strongSelf showInput];
+        [[AuthAlert shared] showInputSuccess:message.length > 0 ? message : @"解绑成功"];
+    }];
 }
 
 - (void)startHeartbeat {
