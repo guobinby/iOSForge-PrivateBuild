@@ -12,6 +12,7 @@
 @property (nonatomic, copy) NSString *popupPlaceholder; // 输入框提示
 @property (nonatomic, copy) NSString *notice;           // 公告
 @property (nonatomic, copy) NSString *buyUrl;           // 购卡网址（空则不显示购卡按钮）
+@property (nonatomic, assign) BOOL showUnbind;         // 是否显示解绑按钮（后台开关）
 @property (nonatomic, assign) NSInteger heartbeat;      // 心跳间隔（秒）
 @end
 
@@ -44,6 +45,7 @@ typedef void(^AuthConfigCallback)(AuthConfigResponse *response, NSString *error)
 typedef void(^AuthStatusCallback)(AuthStatusResponse *response, NSString *error);
 typedef void(^AuthVerifyCallback)(AuthVerifyResponse *response, NSString *error);
 typedef void(^AuthMemberStatusCallback)(BOOL memberExpired, NSInteger expireTime, NSString *error);
+typedef void(^AuthUnbindCallback)(BOOL success, NSString *message);
 
 @interface AuthAPI : NSObject
 
@@ -75,5 +77,12 @@ typedef void(^AuthMemberStatusCallback)(BOOL memberExpired, NSInteger expireTime
                    appKey:(NSString *)appKey
                  deviceID:(NSString *)deviceID
                completion:(AuthMemberStatusCallback)completion;
+
+// 卡密解绑（把卡密从当前设备解绑）
+- (void)unbindCard:(NSString *)serverURL
+              appKey:(NSString *)appKey
+            deviceID:(NSString *)deviceID
+             cardKey:(NSString *)cardKey
+          completion:(AuthUnbindCallback)completion;
 
 @end
