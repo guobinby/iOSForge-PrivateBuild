@@ -11,6 +11,9 @@
 
 @property (nonatomic, copy) void (^onVerify)(NSString *cardKey);
 
+// 购卡网址：为空时不显示购卡按钮
+@property (nonatomic, copy) NSString *buyURL;
+
 - (void)showLoadingWithTitle:(NSString *)title message:(NSString *)message;
 - (void)showInputWithTitle:(NSString *)title
                    message:(NSString *)message
