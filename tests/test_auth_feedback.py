@@ -132,7 +132,7 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         ]
 
         self.assertIn("if (response.authorized)", check_status)
-        self.assertIn("[strongSelf completeAuthorization]", check_status)
+        self.assertIn("[strongSelf enforceMemberStatusForGeneration:generation]", check_status)
         self.assertNotIn("showSuccess", check_status)
         self.assertNotIn("进入应用", check_status)
 
@@ -183,15 +183,35 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("[strongSelf terminateForExpiry]", check_status)
         self.assertIn("[strongSelf terminateForExpiry]", verify)
         self.assertIn("[strongSelf terminateForExpiry]", heartbeat)
-        self.assertIn("scheduleExpiryCheckForTimestamp:response.expireTime", check_status)
+        self.assertIn("enforceMemberStatusForGeneration:generation", check_status)
         self.assertIn("scheduleExpiryCheckForTimestamp:response.expireTime", verify)
-        self.assertIn("scheduleExpiryCheckForTimestamp:response.expireTime", heartbeat)
+        self.assertIn("enforceMemberStatusForGeneration:generation", heartbeat)
         self.assertIn("[self clearPersistedAuthorization]", termination)
         self.assertIn("会员已到期，应用将退出", termination)
+        self.assertIn("checkMemberStatus:", manager)
         self.assertIn("@property (nonatomic, assign) BOOL expired;", api_header)
         self.assertIn("@property (nonatomic, assign) NSInteger expireTime;", api_header)
         self.assertIn('resp.expired = [dataDict[@"expired"] boolValue];', api_source)
         self.assertIn('resp.expireTime = [dataDict[@"expire_time"] integerValue];', api_source)
+
+    def test_buy_button_uses_admin_configured_url(self) -> None:
+        api_header = self.read_auth("AuthAPI.h")
+        api_source = self.read_auth("AuthAPI.m")
+        alert_header = self.read_auth("AuthAlert.h")
+        alert = self.read_auth("AuthAlert.m")
+        manager = self.read_auth("AuthManager.m")
+
+        self.assertIn("@property (nonatomic, copy) NSString *buyUrl;", api_header)
+        self.assertIn('dataDict[@"buy_url"]', api_source)
+        self.assertIn("@property (nonatomic, copy) NSString *buyURL;", alert_header)
+        self.assertIn('setTitle:@"购卡"', alert)
+        self.assertIn("buyButtonTapped:", alert)
+        self.assertIn("openURL:url options:@{} completionHandler:nil", alert)
+        self.assertIn("[AuthAlert shared].buyURL = config.buyUrl ?: @\"\";", manager)
+        self.assertIn("[AuthAlert shared].buyURL = response.buyUrl ?: @\"\";", manager)
+        # 未配置网址或非输入态时隐藏购卡按钮
+        self.assertIn("self.buyButton.hidden = !show;", alert)
+        self.assertIn("BOOL show = self.inputMode", alert)
 
     def test_failed_card_keeps_overlay_open_and_shows_message(self) -> None:
         manager = self.read_auth("AuthManager.m")
