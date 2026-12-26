@@ -42,6 +42,7 @@
 typedef void(^AuthConfigCallback)(AuthConfigResponse *response, NSString *error);
 typedef void(^AuthStatusCallback)(AuthStatusResponse *response, NSString *error);
 typedef void(^AuthVerifyCallback)(AuthVerifyResponse *response, NSString *error);
+typedef void(^AuthMemberStatusCallback)(BOOL memberExpired, NSInteger expireTime, NSString *error);
 
 @interface AuthAPI : NSObject
 
@@ -67,5 +68,11 @@ typedef void(^AuthVerifyCallback)(AuthVerifyResponse *response, NSString *error)
           deviceID:(NSString *)deviceID
            cardKey:(NSString *)cardKey
         completion:(AuthVerifyCallback)completion;
+
+// 查询当前设备绑定卡密所属会员的套餐是否到期（会员到期需要退出应用）
+- (void)checkMemberStatus:(NSString *)serverURL
+                   appKey:(NSString *)appKey
+                 deviceID:(NSString *)deviceID
+               completion:(AuthMemberStatusCallback)completion;
 
 @end
