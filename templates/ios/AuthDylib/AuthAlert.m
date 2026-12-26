@@ -10,6 +10,8 @@
 
 @property (nonatomic, copy) void (^onSubmit)(NSString *cardKey);
 @property (nonatomic, copy) NSString *buyURL;
+@property (nonatomic, copy) void (^onUnbind)(NSString *cardKey);
+@property (nonatomic, assign) BOOL showUnbind;
 
 - (void)showLoadingWithTitle:(NSString *)title message:(NSString *)message;
 - (void)showInputWithTitle:(NSString *)title
@@ -18,6 +20,7 @@
                     notice:(NSString *)notice;
 - (void)showSuccessWithExpireDate:(NSString *)expireDate;
 - (void)showInputError:(NSString *)message;
+- (void)showInputSuccess:(NSString *)message;
 - (void)setBusy:(BOOL)busy;
 - (void)showMessageWithTitle:(NSString *)title
                      message:(NSString *)message
@@ -36,6 +39,7 @@
 @property (nonatomic, strong) UITextField *textField;
 @property (nonatomic, strong) UIButton *primaryButton;
 @property (nonatomic, strong) UIButton *buyButton;
+@property (nonatomic, strong) UIButton *unbindButton;
 @property (nonatomic, strong) NSLayoutConstraint *panelCenterYConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *textFieldHeightConstraint;
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *windowConstraints;
@@ -155,11 +159,31 @@
     [self.buyButton.heightAnchor constraintEqualToConstant:46.0].active = YES;
     self.buyButton.hidden = YES;
 
+    self.unbindButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.unbindButton.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.unbindButton.userInteractionEnabled = YES;
+    self.unbindButton.exclusiveTouch = YES;
+    self.unbindButton.layer.cornerRadius = 8.0;
+    self.unbindButton.layer.borderWidth = 1.0;
+    self.unbindButton.layer.borderColor = [UIColor systemOrangeColor].CGColor;
+    self.unbindButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    [self.unbindButton setTitleColor:[UIColor systemOrangeColor]
+                            forState:UIControlStateNormal];
+    [self.unbindButton setTitleColor:[UIColor systemOrangeColor]
+                            forState:UIControlStateHighlighted];
+    [self.unbindButton setTitle:@"解绑" forState:UIControlStateNormal];
+    [self.unbindButton addTarget:self
+                           action:@selector(unbindButtonTapped:)
+                 forControlEvents:UIControlEventTouchUpInside];
+    [self.unbindButton.heightAnchor constraintEqualToConstant:46.0].active = YES;
+    self.unbindButton.hidden = YES;
+
     [stack addArrangedSubview:self.titleLabel];
     [stack addArrangedSubview:self.messageLabel];
     [stack addArrangedSubview:self.errorLabel];
     [stack addArrangedSubview:self.textField];
     [stack addArrangedSubview:self.primaryButton];
+    [stack addArrangedSubview:self.unbindButton];
     [stack addArrangedSubview:self.buyButton];
 
     UILayoutGuide *safeArea = self.safeAreaLayoutGuide;
@@ -263,7 +287,7 @@
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
-    [self refreshBuyButton];
+    [self refreshActionButtons];
 }
 
 - (void)showSuccessWithExpireDate:(NSString *)expireDate {
@@ -284,21 +308,35 @@
     [self endEditing:YES];
 }
 
-- (void)refreshBuyButton {
-    BOOL show = self.inputMode
+- (void)refreshActionButtons {
+    BOOL showBuy = self.inputMode
         && self.buyURL.length > 0;
-    self.buyButton.hidden = !show;
+    self.buyButton.hidden = !showBuy;
+    BOOL showUnbind = self.inputMode
+        && self.showUnbind;
+    self.unbindButton.hidden = !showUnbind;
 }
 
 - (void)setBuyURL:(NSString *)buyURL {
     _buyURL = [buyURL copy];
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self refreshBuyButton];
+            [self refreshActionButtons];
         });
         return;
     }
-    [self refreshBuyButton];
+    [self refreshActionButtons];
+}
+
+- (void)setShowUnbind:(BOOL)showUnbind {
+    _showUnbind = showUnbind;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self refreshActionButtons];
+        });
+        return;
+    }
+    [self refreshActionButtons];
 }
 
 - (void)buyButtonTapped:(UIButton *)sender {
@@ -314,6 +352,31 @@
     });
 }
 
+- (void)unbindButtonTapped:(UIButton *)sender {
+    if (self.busy) return;
+
+    NSString *cardKey = [self.textField.text stringByTrimmingCharactersInSet:
+                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (cardKey.length == 0) {
+        self.errorLabel.text = @"请输入卡密";
+        self.errorLabel.textColor = [UIColor systemRedColor];
+        self.errorLabel.hidden = NO;
+        [self.textField becomeFirstResponder];
+        return;
+    }
+
+    if (!self.onUnbind) {
+        self.errorLabel.text = @"授权尚未初始化，请重新打开应用";
+        self.errorLabel.textColor = [UIColor systemRedColor];
+        self.errorLabel.hidden = NO;
+        return;
+    }
+
+    self.errorLabel.hidden = YES;
+    [self setBusy:YES];
+    self.onUnbind(cardKey);
+}
+
 - (void)showInputError:(NSString *)message {
     self.inputMode = YES;
     self.busy = NO;
@@ -325,7 +388,22 @@
     self.primaryButton.userInteractionEnabled = YES;
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
-    [self refreshBuyButton];
+    [self refreshActionButtons];
+}
+
+- (void)showInputSuccess:(NSString *)message {
+    self.inputMode = YES;
+    self.busy = NO;
+    self.errorLabel.text = message.length > 0 ? message : @"解绑成功";
+    self.errorLabel.textColor = [UIColor systemGreenColor];
+    self.errorLabel.hidden = NO;
+    self.textField.enabled = YES;
+    self.primaryButton.hidden = NO;
+    self.primaryButton.enabled = YES;
+    self.primaryButton.userInteractionEnabled = YES;
+    self.primaryButton.alpha = 1.0;
+    [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
+    [self refreshActionButtons];
 }
 
 - (void)setBusy:(BOOL)busy {
@@ -336,6 +414,8 @@
     [self.primaryButton setTitle:busy ? @"验证中..." : @"验证"
                         forState:UIControlStateNormal];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
+    self.unbindButton.enabled = !busy;
+    self.unbindButton.alpha = busy ? 0.62 : 1.0;
 }
 
 - (void)showMessageWithTitle:(NSString *)title
@@ -505,7 +585,11 @@
         self.overlayView.onSubmit = ^(NSString *cardKey) {
             if (weakSelf.onVerify) weakSelf.onVerify(cardKey);
         };
+        self.overlayView.onUnbind = ^(NSString *cardKey) {
+            if (weakSelf.onUnbind) weakSelf.onUnbind(cardKey);
+        };
         self.overlayView.buyURL = self.buyURL;
+        self.overlayView.showUnbind = self.showUnbind;
         if (!self.observingWindowChanges) {
             self.observingWindowChanges = YES;
             [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
@@ -531,6 +615,20 @@
         return;
     }
     self.overlayView.buyURL = buyURL;
+}
+
+- (void)setShowUnbind:(BOOL)showUnbind {
+    _showUnbind = showUnbind;
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.overlayView.showUnbind = strongSelf.showUnbind;
+        });
+        return;
+    }
+    self.overlayView.showUnbind = showUnbind;
 }
 
 - (void)attachOverlayIfPossible:(NSUInteger)retryCount {
@@ -601,6 +699,14 @@
     });
 }
 
+- (void)showInputSuccess:(NSString *)message {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AuthOverlayView *overlay = [self ensureOverlay];
+        [overlay showInputSuccess:message];
+        [self attachOverlayIfPossible:0];
+    });
+}
+
 - (void)setBusy:(BOOL)busy {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.overlayView setBusy:busy];
@@ -627,6 +733,7 @@
         self.overlayView = nil;
         self.windowRetryScheduled = NO;
         self.onVerify = nil;
+        self.onUnbind = nil;
         [overlay endEditing:YES];
         [NSLayoutConstraint deactivateConstraints:overlay.windowConstraints ?: @[]];
         [overlay removeFromSuperview];
