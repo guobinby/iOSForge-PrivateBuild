@@ -9,6 +9,7 @@
 @interface AuthOverlayView : UIView <UITextFieldDelegate>
 
 @property (nonatomic, copy) void (^onSubmit)(NSString *cardKey);
+@property (nonatomic, copy) NSString *buyURL;
 
 - (void)showLoadingWithTitle:(NSString *)title message:(NSString *)message;
 - (void)showInputWithTitle:(NSString *)title
@@ -34,6 +35,7 @@
 @property (nonatomic, strong) UILabel *errorLabel;
 @property (nonatomic, strong) UITextField *textField;
 @property (nonatomic, strong) UIButton *primaryButton;
+@property (nonatomic, strong) UIButton *buyButton;
 @property (nonatomic, strong) NSLayoutConstraint *panelCenterYConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *textFieldHeightConstraint;
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *windowConstraints;
@@ -134,11 +136,32 @@
                                   UIControlEventTouchCancel];
     [self.primaryButton.heightAnchor constraintEqualToConstant:48.0].active = YES;
 
+    self.buyButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.buyButton.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    self.buyButton.userInteractionEnabled = YES;
+    self.buyButton.exclusiveTouch = YES;
+    self.buyButton.layer.cornerRadius = 8.0;
+    self.buyButton.layer.borderWidth = 1.0;
+    self.buyButton.layer.borderColor = [UIColor systemBlueColor].CGColor;
+    self.buyButton.titleLabel.font = [UIFont systemFontOfSize:16.0]
+                                                      weight:UIFontWeightSemibold];
+    [self.buyButton setTitleColor:[UIColor systemBlueColor]
+                           forState:UIControlStateNormal];
+    [self.buyButton setTitleColor:[UIColor systemBlueColor]
+                           forState:UIControlStateHighlighted];
+    [self.buyButton setTitle:@"购卡" forState:UIControlStateNormal];
+    [self.buyButton addTarget:self
+                        action:@selector(buyButtonTapped:)
+              forControlEvents:UIControlEventTouchUpInside];
+    [self.buyButton.heightAnchor constraintEqualToConstant:46.0].active = YES;
+    self.buyButton.hidden = YES;
+
     [stack addArrangedSubview:self.titleLabel];
     [stack addArrangedSubview:self.messageLabel];
     [stack addArrangedSubview:self.errorLabel];
     [stack addArrangedSubview:self.textField];
     [stack addArrangedSubview:self.primaryButton];
+    [stack addArrangedSubview:self.buyButton];
 
     UILayoutGuide *safeArea = self.safeAreaLayoutGuide;
     self.panelCenterYConstraint =
@@ -215,6 +238,7 @@
     self.textField.hidden = YES;
     self.textFieldHeightConstraint.active = NO;
     self.primaryButton.hidden = YES;
+    self.buyButton.hidden = YES;
 }
 
 - (void)showInputWithTitle:(NSString *)title
@@ -240,6 +264,7 @@
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
     self.primaryButton.titleLabel.textColor = [UIColor whiteColor];
+    [self refreshBuyButton];
 }
 
 - (void)showSuccessWithExpireDate:(NSString *)expireDate {
@@ -256,7 +281,38 @@
     self.textField.hidden = YES;
     self.textFieldHeightConstraint.active = NO;
     self.primaryButton.hidden = YES;
+    self.buyButton.hidden = YES;
     [self endEditing:YES];
+}
+
+- (void)refreshBuyButton {
+    BOOL show = self.inputMode
+        && self.buyURL.length > 0;
+    self.buyButton.hidden = !show;
+}
+
+- (void)setBuyURL:(NSString *)buyURL {
+    _buyURL = [buyURL copy];
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self refreshBuyButton];
+        });
+        return;
+    }
+    [self refreshBuyButton];
+}
+
+- (void)buyButtonTapped:(UIButton *)sender {
+    NSString *urlText = [self.buyURL stringByTrimmingCharactersInSet:
+                          [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSURL *url = urlText.length > 0 ? [NSURL URLWithString:urlText] : nil;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (!url || !( [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] )) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    });
 }
 
 - (void)showInputError:(NSString *)message {
@@ -270,6 +326,7 @@
     self.primaryButton.userInteractionEnabled = YES;
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:@"验证" forState:UIControlStateNormal];
+    [self refreshBuyButton];
 }
 
 - (void)setBusy:(BOOL)busy {
@@ -296,6 +353,7 @@
     self.textField.hidden = YES;
     self.textFieldHeightConstraint.active = NO;
     self.primaryButton.hidden = NO;
+    self.buyButton.hidden = YES;
     self.primaryButton.enabled = YES;
     self.primaryButton.alpha = 1.0;
     [self.primaryButton setTitle:buttonTitle.length > 0 ? buttonTitle : @"重试"
@@ -448,6 +506,7 @@
         self.overlayView.onSubmit = ^(NSString *cardKey) {
             if (weakSelf.onVerify) weakSelf.onVerify(cardKey);
         };
+        self.overlayView.buyURL = self.buyURL;
         if (!self.observingWindowChanges) {
             self.observingWindowChanges = YES;
             [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
@@ -459,6 +518,20 @@
         }
     }
     return self.overlayView;
+}
+
+- (void)setBuyURL:(NSString *)buyURL {
+    _buyURL = [buyURL copy];
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.overlayView.buyURL = strongSelf.buyURL;
+        });
+        return;
+    }
+    self.overlayView.buyURL = buyURL;
 }
 
 - (void)attachOverlayIfPossible:(NSUInteger)retryCount {
