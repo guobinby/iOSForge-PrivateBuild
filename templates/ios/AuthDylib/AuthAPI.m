@@ -149,6 +149,7 @@ static NSURL *AuthAPIURL(NSString *serverURL, NSString *path, NSArray<NSURLQuery
         resp.notice = dataDict[@"notice"] ?: @"";
         resp.buyUrl = [dataDict[@"buy_url"] isKindOfClass:[NSString class]]
             ? dataDict[@"buy_url"] : @"";
+        resp.showUnbind = [dataDict[@"show_unbind"] boolValue];
         resp.heartbeat = [dataDict[@"heartbeat"] integerValue] ?: 60;
         
         NSLog(@"[AuthAPI] 配置获取成功");
@@ -342,6 +343,58 @@ static NSURL *AuthAPIURL(NSString *serverURL, NSString *path, NSArray<NSURLQuery
         NSLog(@"[AuthAPI] 会员状态: member_expired=%d", memberExpired);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) completion(memberExpired, expireTime, nil);
+        });
+    }];
+    [task resume];
+}
+
+- (void)unbindCard:(NSString *)serverURL
+              appKey:(NSString *)appKey
+            deviceID:(NSString *)deviceID
+             cardKey:(NSString *)cardKey
+          completion:(AuthUnbindCallback)completion {
+    NSURL *url = AuthAPIURL(serverURL, @"/index.php/api/iosauth/unbind", @[]);
+    if (!url) {
+        dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(NO, @"无效的服务器地址"); });
+        return;
+    }
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = self.timeout;
+    [request setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+                                @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    NSString *encodedAppKey = [appKey stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+    NSString *encodedDeviceId = [deviceID stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+    NSString *encodedCardKey = [cardKey stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+    NSString *body = [NSString stringWithFormat:@"app_key=%@&device_id=%@&card_key=%@",
+                       encodedAppKey, encodedDeviceId, encodedCardKey];
+    request.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+
+    NSLog(@"[AuthAPI] 解绑卡密: %@", url.absoluteString);
+
+    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *urlResp, NSError *error) {
+        if (error || !data) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(NO, error ? @"网络连接失败" : @"服务器无响应");
+            });
+            return;
+        }
+        NSError *jsonError;
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+        if (jsonError || ![json isKindOfClass:[NSDictionary class]]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(NO, @"数据解析错误");
+            });
+            return;
+        }
+        NSInteger code = [json[@"code"] integerValue];
+        NSString *message = [json[@"msg"] isKindOfClass:[NSString class]] ? json[@"msg"] : @"";
+        NSLog(@"[AuthAPI] 解绑结果: code=%ld msg=%@", (long)code, message);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(code == 1, message);
         });
     }];
     [task resume];
