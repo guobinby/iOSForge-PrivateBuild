@@ -11,6 +11,7 @@
 @property (nonatomic, copy) NSString *popupContent;     // 弹窗内容
 @property (nonatomic, copy) NSString *popupPlaceholder; // 输入框提示
 @property (nonatomic, copy) NSString *notice;           // 公告
+@property (nonatomic, copy) NSString *buyUrl;           // 购卡网址（空则不显示购卡按钮）
 @property (nonatomic, assign) NSInteger heartbeat;      // 心跳间隔（秒）
 @end
 
