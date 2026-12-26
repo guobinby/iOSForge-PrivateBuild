@@ -210,8 +210,32 @@ class AuthFeedbackRegressionTests(unittest.TestCase):
         self.assertIn("[AuthAlert shared].buyURL = config.buyUrl ?: @\"\";", manager)
         self.assertIn("[AuthAlert shared].buyURL = response.buyUrl ?: @\"\";", manager)
         # 未配置网址或非输入态时隐藏购卡按钮
-        self.assertIn("self.buyButton.hidden = !show;", alert)
-        self.assertIn("BOOL show = self.inputMode", alert)
+        self.assertIn("self.buyButton.hidden = !showBuy;", alert)
+        self.assertIn("BOOL showBuy = self.inputMode", alert)
+
+    def test_unbind_button_is_controlled_by_admin_switch(self) -> None:
+        api_header = self.read_auth("AuthAPI.h")
+        api_source = self.read_auth("AuthAPI.m")
+        alert_header = self.read_auth("AuthAlert.h")
+        alert = self.read_auth("AuthAlert.m")
+        manager = self.read_auth("AuthManager.m")
+
+        self.assertIn("@property (nonatomic, assign) BOOL showUnbind;", api_header)
+        self.assertIn('dataDict[@"show_unbind"]', api_source)
+        self.assertIn("/index.php/api/iosauth/unbind", api_source)
+        self.assertIn('setTitle:@"解绑"', alert)
+        self.assertIn("unbindButtonTapped:", alert)
+        self.assertIn("@property (nonatomic, assign) BOOL showUnbind;", alert_header)
+        self.assertIn("@property (nonatomic, copy) void (^onUnbind)(NSString *cardKey);", alert_header)
+        self.assertIn("self.unbindButton.hidden = !showUnbind;", alert)
+        self.assertIn("BOOL showUnbind = self.inputMode", alert)
+        self.assertIn("self.showUnbind;", alert)
+        self.assertIn("[AuthAlert shared].showUnbind = config.showUnbind;", manager)
+        self.assertIn("[AuthAlert shared].showUnbind = response.showUnbind;", manager)
+        self.assertIn("[weakSelf unbind:cardKey];", manager)
+        self.assertIn("[AuthAPI shared] unbindCard:", manager)
+        self.assertIn("[strongSelf showInput];", manager)
+        self.assertIn("showInputSuccess:", manager)
 
     def test_failed_card_keeps_overlay_open_and_shows_message(self) -> None:
         manager = self.read_auth("AuthManager.m")
