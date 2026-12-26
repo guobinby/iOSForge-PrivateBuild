@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "run_id": 51954852486,
+  "repository": "guobinby/iOSForge-PrivateBuild",
+  "branch": "main",
+  "request_id": "unbind-button-20261226133205",
+  "build_type": "dylib",
+  "notify_via_github": true,
+  "created_at": "2026-12-26T13:32:18Z",
+  "source": null,
+  "source_head_sha": "dc949e5f05d75c6c59012f71396e46ad0ae4c91c",
+  "outputs": []
+}
