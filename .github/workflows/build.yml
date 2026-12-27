@@ -119,6 +119,7 @@ jobs:
         with:
           xcode-version: ${{ vars.IOSFORGE_XCODE_VERSION || '16.4' }}
           theos: 'true'
+          cocoapods: 'false'
       - name: Configure AuthDylib
         if: inputs.build_type == 'dylib' || inputs.build_type == 'framework' || inputs.build_type == 'deb'
         env:
