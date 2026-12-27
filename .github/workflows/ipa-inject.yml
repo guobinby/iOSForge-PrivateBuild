@@ -353,6 +353,41 @@ jobs:
             "$AUTH_SERVER_URL" \
             "$AUTH_APP_KEY"
           test -f "$RUNNER_TEMP/authdylib/AuthDylib.dylib"
+          # 防止预编译模板再次落后于源码：模板必须包含 AuthManager 的
+          # unbind: 方法选择器，否则解绑按钮点击后无响应。
+          python3 - "$RUNNER_TEMP/authdylib/AuthDylib.dylib" <<'PY'
+          from pathlib import Path
+          import struct
+          import sys
+
+          data = Path(sys.argv[1]).read_bytes()
+          magic = struct.unpack(">I", data[:4])[0]
+          slices: list[bytes] = []
+          if magic in (0xCAFEBABE, 0xCAFEBABF):
+              count = struct.unpack(">I", data[4:8])[0]
+              for index in range(count):
+                  offset = 8 + index * (20 if magic == 0xCAFEBABE else 32)
+                  if magic == 0xCAFEBABE:
+                      _, _, slice_offset, slice_size, _ = struct.unpack(">iiIII", data[offset:offset + 20])
+                  else:
+                      _, _, slice_offset, slice_size, _, _ = struct.unpack(">iiQQII", data[offset:offset + 32])
+                  slices.append(data[slice_offset:slice_offset + slice_size])
+          else:
+              slices.append(data)
+          required = (
+              b"unbind:",
+              b"unbindButtonTapped:",
+              b"unbindCard:appKey:deviceID:cardKey:completion:",
+          )
+          for index, chunk in enumerate(slices):
+              for marker in required:
+                  if marker not in chunk:
+                      raise SystemExit(
+                          f"AuthDylib template slice {index} is stale: missing {marker.decode()}. "
+                          "Rebuild templates/ios/AuthDylib_template.dylib via build-auth-template.yml."
+                      )
+          print(f"AuthDylib template contains unbind selectors in {len(slices)} slice(s).")
+          PY
       - name: Prepare optional injection plugin
         shell: bash
         run: |
