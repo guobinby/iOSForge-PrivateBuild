@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "run_id": 52062199011,
+  "repository": "guobinby/iOSForge-PrivateBuild",
+  "branch": "main",
+  "request_id": "BUILD-20261227132141-e22bff",
+  "build_type": "framework",
+  "notify_via_github": false,
+  "created_at": "2026-12-27T05:23:20Z",
+  "source": null,
+  "source_head_sha": "e1538e9c4168bd3ec78b50ecf91195dfb1635045",
+  "outputs": []
+}
