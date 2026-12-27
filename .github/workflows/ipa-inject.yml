@@ -135,6 +135,10 @@ jobs:
         with:
           xcode-version: ${{ vars.IOSFORGE_XCODE_VERSION || '16.4' }}
           theos: 'true'
+          # CocoaPods is only required when building an Xcode source project.
+          # Direct IPA injection never runs `pod install`, so skip the Ruby +
+          # CocoaPods install there to shorten the macOS runner setup step.
+          cocoapods: ${{ inputs.source_kind == 'xcode' && 'true' || 'false' }}
       - name: Validate build inputs
         shell: bash
         env:
