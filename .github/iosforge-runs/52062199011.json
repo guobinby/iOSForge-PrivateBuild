@@ -9,5 +9,12 @@
   "created_at": "2026-12-27T05:23:20Z",
   "source": null,
   "source_head_sha": "e1538e9c4168bd3ec78b50ecf91195dfb1635045",
-  "outputs": []
+  "outputs": [
+    {
+      "path": "sources/Download/ttfauthdy.framework.tar.gz",
+      "sha": "f3499fcd2fee68ca59355825c422890c1c69d69f"
+    }
+  ],
+  "status": "success",
+  "completed_at": "2026-12-27T05:24:14Z"
 }
