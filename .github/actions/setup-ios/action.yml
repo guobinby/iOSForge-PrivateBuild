@@ -7,6 +7,9 @@ inputs:
   theos:
     description: Install Theos and patched SDKs
     default: 'false'
+  cocoapods:
+    description: Install CocoaPods (only needed for Xcode app builds)
+    default: 'true'
   diagnostics:
     description: Install disposable verification tools
     default: 'false'
@@ -27,6 +30,7 @@ runs:
         test -d "$developer_dir" || { echo "Runner does not contain Xcode $XCODE_VERSION. Set IOSFORGE_XCODE_VERSION to an installed version."; exit 1; }
         echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
     - uses: ruby/setup-ruby@v1
+      if: inputs.cocoapods == 'true'
       with:
         ruby-version: '3.3'
     - name: Install common tools
@@ -34,16 +38,17 @@ runs:
       env:
         HOMEBREW_NO_AUTO_UPDATE: '1'
         INSTALL_THEOS: ${{ inputs.theos }}
+        INSTALL_COCOAPODS: ${{ inputs.cocoapods }}
         DIAGNOSTICS: ${{ inputs.diagnostics }}
       run: |
         set -euo pipefail
         if [ "$INSTALL_THEOS" = "true" ]; then brew install make ldid dpkg; fi
         if [ "$DIAGNOSTICS" = "true" ]; then brew install xcodegen; fi
-        gem install cocoapods -v 1.16.2 --no-document
+        if [ "$INSTALL_COCOAPODS" = "true" ]; then gem install cocoapods -v 1.16.2 --no-document; fi
         python -m pip install -e .
         xcodebuild -version
         xcrun --sdk iphoneos --show-sdk-version
-        pod --version
+        if [ "$INSTALL_COCOAPODS" = "true" ]; then pod --version; fi
     - uses: actions/cache/restore@v4
       if: inputs.theos == 'true'
       id: theos-cache
