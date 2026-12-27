@@ -17,7 +17,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
-ALLOWED_SUFFIXES = {".ipa", ".deb", ".dylib"}
+ALLOWED_SUFFIXES = {".ipa", ".deb", ".dylib", ".gz"}
 MAX_FILE_SIZE = 95 * 1024 * 1024
 MAX_ATTEMPTS = 8
 MANIFEST_DIRECTORY = ".github/iosforge-runs"
@@ -44,7 +44,12 @@ def collect_outputs(output_dir: Path) -> list[Path]:
     if not isinstance(products, list) or not products:
         raise RuntimeError("Missing files for the current build.")
     kind = os.environ.get("IOSFORGE_BUILD_TYPE", "auto")
-    allowed = ALLOWED_SUFFIXES if kind == "auto" else ALLOWED_SUFFIXES.intersection({"." + kind})
+    if kind == "framework":
+        allowed = {".gz"}
+    elif kind == "auto":
+        allowed = ALLOWED_SUFFIXES
+    else:
+        allowed = ALLOWED_SUFFIXES.intersection({"." + kind})
     files: list[Path] = []
     names: set[str] = set()
     for name in products:

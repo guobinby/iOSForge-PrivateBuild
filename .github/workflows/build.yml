@@ -8,7 +8,7 @@ on:
         required: true
         default: auto
         type: choice
-        options: [auto, dylib, deb, ipa]
+        options: [auto, dylib, framework, deb, ipa]
       xcode_project:
         description: Xcode 工程路径（单工程可留空自动识别）
         type: string
@@ -120,7 +120,7 @@ jobs:
           xcode-version: ${{ vars.IOSFORGE_XCODE_VERSION || '16.4' }}
           theos: 'true'
       - name: Configure AuthDylib
-        if: inputs.build_type == 'dylib' || inputs.build_type == 'deb'
+        if: inputs.build_type == 'dylib' || inputs.build_type == 'framework' || inputs.build_type == 'deb'
         env:
           AUTH_SERVER_URL: ${{ inputs.server_url }}
           AUTH_APP_KEY: ${{ inputs.app_key }}
@@ -195,6 +195,7 @@ jobs:
           set -euo pipefail
           case "$BUILD_TYPE" in
             dylib) iosforge --source-dir "$SOURCE_DIRECTORY" build-dylib --output-dir dist ;;
+            framework) iosforge --source-dir "$SOURCE_DIRECTORY" build-framework --server-url "${{ inputs.server_url }}" --app-key "${{ inputs.app_key }}" --output-dir dist ;;
             deb) iosforge --source-dir "$SOURCE_DIRECTORY" build-deb --output-dir dist ;;
             auto) iosforge --source-dir "$SOURCE_DIRECTORY" build-tweak --output-dir dist ;;
             *) echo "Unexpected plugin build type"; exit 1 ;;

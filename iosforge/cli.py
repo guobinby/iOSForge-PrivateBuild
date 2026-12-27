@@ -11,7 +11,7 @@ from .dependencies import prepare_app, prepare_custom
 from .discovery import plugin_manifest, scoped_manifest
 from .ipa import package_ipa
 from .manifest import Manifest, ManifestError
-from .plugin import build_all, build_deb, build_plugin
+from .plugin import build_all, build_deb, build_framework, build_plugin
 from .process import BuildError
 from .source_parts import restore_sources
 
@@ -35,6 +35,22 @@ def parser() -> argparse.ArgumentParser:
     deb.add_argument("--output-dir", type=Path, default=Path("dist"))
     both = commands.add_parser("build-tweak", help="build a Theos project once and output both dylib and deb")
     both.add_argument("--output-dir", type=Path, default=Path("dist"))
+
+    framework = commands.add_parser(
+        "build-framework",
+        help="build a Theos plugin as ttfauthdy.framework.tar.gz",
+    )
+    framework.add_argument(
+        "--server-url",
+        default="",
+        help="expected authorization server URL embedded in the build",
+    )
+    framework.add_argument(
+        "--app-key",
+        default="",
+        help="expected authorization app key embedded in the build",
+    )
+    framework.add_argument("--output-dir", type=Path, default=Path("dist"))
 
     app = commands.add_parser("build-app", help="archive and export an Xcode app into an IPA")
     app.add_argument("--project", type=Path, help="override [app].project")
@@ -76,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             prepare_custom(manifest)
         if args.command == "build-app":
             manifest = prepare_app(manifest, args.project, args.scheme)
-        elif args.command in {"build-dylib", "build-plugin", "build-deb", "build-tweak"}:
+        elif args.command in {"build-dylib", "build-plugin", "build-deb", "build-tweak", "build-framework"}:
             manifest = plugin_manifest(manifest)
         errors = manifest.validate()
         if errors:
@@ -92,6 +108,13 @@ def main(argv: list[str] | None = None) -> int:
             outputs = build_deb(manifest, args.output_dir)
         elif args.command == "build-tweak":
             outputs = build_all(manifest, args.output_dir)
+        elif args.command == "build-framework":
+            outputs = build_framework(
+                manifest,
+                args.output_dir,
+                server_url=args.server_url,
+                app_key=args.app_key,
+            )
         elif args.command == "build-app":
             export_options = args.export_options.resolve() if args.export_options else None
             outputs = build_app(manifest, args.output_dir, export_options, unsigned=args.unsigned, bundle_id=args.bundle_id)

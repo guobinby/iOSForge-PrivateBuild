@@ -13,7 +13,7 @@ from .source_parts import restore_sources
 
 def plan(manifest: Manifest, build_type: str) -> dict[str, str]:
     automatic = build_type == "auto"
-    plugin = find_plugin(manifest, required=not automatic) if build_type in {"auto", "dylib", "deb"} else None
+    plugin = find_plugin(manifest, required=not automatic) if build_type in {"auto", "dylib", "deb", "framework"} else None
     override = os.environ.get("XCODE_PROJECT", "").strip()
     app = find_app(manifest, Path(override) if override else None, required=not automatic) if build_type in {"auto", "ipa"} else None
     return {"plugin": str(plugin is not None).lower(), "app": str(app is not None).lower()}
@@ -22,7 +22,7 @@ def plan(manifest: Manifest, build_type: str) -> dict[str, str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["plan"])
-    parser.add_argument("--type", choices=["auto", "dylib", "deb", "ipa"], default="auto")
+    parser.add_argument("--type", choices=["auto", "dylib", "deb", "framework", "ipa"], default="auto")
     args = parser.parse_args()
     try:
         manifest = Manifest.load(Path("iosforge.toml"))
